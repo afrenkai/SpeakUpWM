@@ -65,17 +65,19 @@ def chunk_scores(
     objective: WorldModelObjective,
     batch: dict[str, Tensor],
     chunks: int,
-    members: int,
+    n_futures: int,
     integration_steps: int,
     seed: int,
 ) -> dict[str, Tensor]:
     clips = batch["video"].shape[0]
-    repeated = {name: repeat(tensor, "clip ... -> (member clip) ...", member=members) for name, tensor in batch.items()}
+    repeated = {
+        name: repeat(tensor, "clip ... -> (future clip) ...", future=n_futures) for name, tensor in batch.items()
+    }
     result = chained_rollout(objective, repeated, chunks, integration_steps, seed)
     scores = {}
     for modality, axes in (("video", (2, 3, 4)), ("audio", (2, 3))):
         predicted = rearrange(
-            result[f"predicted_{modality}"].float(), "(member clip) ... -> member clip ...", member=members
+            result[f"predicted_{modality}"].float(), "(future clip) ... -> future clip ...", future=n_futures
         )
         target = result[f"true_{modality}"][:clips].float()
         crps = rearrange(ensemble_crps(predicted, target), "clip (chunk time) ... -> clip chunk time ...", chunk=chunks)
@@ -119,7 +121,7 @@ def main(
     chunks: int,
     clips: int | None,
     batch_size: int,
-    members: int,
+    n_futures: int,
     integration_steps: int,
 ) -> None:
     config = PretrainConfig.model_validate_json((run / "config.json").read_text())
@@ -135,7 +137,7 @@ def main(
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bfloat16):
             for name, variant in ablations(objective, batch).items():
                 scores = chunk_scores(
-                    objective, context_only(variant, batch, objective), chunks, members, integration_steps, index
+                    objective, context_only(variant, batch, objective), chunks, n_futures, integration_steps, index
                 )
                 for metric, value in scores.items():
                     collected.setdefault(f"{name}/{metric}", []).append(value.float().cpu())
@@ -164,7 +166,7 @@ if __name__ == "__main__":
     parser.add_argument("--chunks", type=int, default=2)
     parser.add_argument("--clips", type=int)
     parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--members", type=int, default=4)
+    parser.add_argument("--n-futures", type=int, default=4)
     parser.add_argument("--integration-steps", type=int, default=8)
     args = parser.parse_args()
     main(
@@ -174,6 +176,6 @@ if __name__ == "__main__":
         args.chunks,
         args.clips,
         args.batch_size,
-        args.members,
+        args.n_futures,
         args.integration_steps,
     )

@@ -59,15 +59,17 @@ def consistency(result: dict[str, Tensor], clips: int, maximum_lag: int) -> dict
 
 @torch.no_grad()
 def clip_crps(
-    objective: WorldModelObjective, batch: dict[str, Tensor], members: int, integration_steps: int, seed: int
+    objective: WorldModelObjective, batch: dict[str, Tensor], n_futures: int, integration_steps: int, seed: int
 ) -> dict[str, Tensor]:
     clips = batch["video"].shape[0]
-    repeated = {name: repeat(tensor, "clip ... -> (member clip) ...", member=members) for name, tensor in batch.items()}
+    repeated = {
+        name: repeat(tensor, "clip ... -> (future clip) ...", future=n_futures) for name, tensor in batch.items()
+    }
     result = rollout(objective, repeated, integration_steps, seed)
     scores = {}
     for modality, axes in (("video", (1, 2, 3)), ("audio", (1, 2))):
         predicted = rearrange(
-            result[f"predicted_{modality}"].float(), "(member clip) ... -> member clip ...", member=members
+            result[f"predicted_{modality}"].float(), "(future clip) ... -> future clip ...", future=n_futures
         )
         target = result[f"true_{modality}"][:clips].float()
         scores[modality] = ensemble_crps(predicted, target).mean(dim=axes)
@@ -120,10 +122,11 @@ def main(
     audio_twin: Path | None,
     clips: int | None,
     batch_size: int,
-    members: int,
+    n_futures: int,
     integration_steps: int,
     onset_steps: int,
     null_actions: bool,
+    tag: str | None,
 ) -> None:
     config = PretrainConfig.model_validate_json((run / "config.json").read_text())
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -157,12 +160,12 @@ def main(
         }
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bfloat16):
             crps = {
-                name: clip_crps(objective, variant, members, integration_steps, index)
+                name: clip_crps(objective, variant, n_futures, integration_steps, index)
                 for name, variant in variants.items()
             }
             for name, twin in twins.items():
                 if twin is not None:
-                    crps[name] = clip_crps(twin, batch, members, integration_steps, index)
+                    crps[name] = clip_crps(twin, batch, n_futures, integration_steps, index)
         values = {
             **{
                 f"{modality}_crps_{name}": scores[modality]
@@ -202,7 +205,8 @@ def main(
             summary[f"consistency/{name}/{metric}"] = tensors[f"{metric}_{name}"].mean().item()
     for name, value in summary.items():
         print(f"{name}: {value}", flush=True)
-    save_summary(summary, checkpoint, "cross_modal_null_actions" if null_actions else "cross_modal", cache)
+    evaluation = "cross_modal_null_actions" if null_actions else "cross_modal"
+    save_summary(summary, checkpoint, evaluation if tag is None else f"{evaluation}_{tag}", cache)
 
 
 if __name__ == "__main__":
@@ -214,10 +218,11 @@ if __name__ == "__main__":
     parser.add_argument("--audio-twin", type=Path)
     parser.add_argument("--clips", type=int)
     parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--members", type=int, default=4)
+    parser.add_argument("--n-futures", type=int, default=4)
     parser.add_argument("--integration-steps", type=int, default=8)
     parser.add_argument("--onset-steps", type=int, default=10)
     parser.add_argument("--null-actions", action="store_true")
+    parser.add_argument("--tag")
     args = parser.parse_args()
     main(
         args.run,
@@ -227,8 +232,9 @@ if __name__ == "__main__":
         args.audio_twin,
         args.clips,
         args.batch_size,
-        args.members,
+        args.n_futures,
         args.integration_steps,
         args.onset_steps,
         args.null_actions,
+        args.tag,
     )

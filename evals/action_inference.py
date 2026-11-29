@@ -6,10 +6,10 @@ from torch import Tensor
 from data.control_types import ControlLayout
 from data.latent_cache import CachedClipDataset
 from evals.eval_types import ActionSearchConfig, CostModality
-from evals.samples import kept_steps, resolve_checkpoint, save_summary
+from evals.samples import context_audio_variant, kept_steps, resolve_checkpoint, save_summary
 from training.objective import WorldModelObjective, checkpoint_weights, restore_objective
 from training.training_types import PretrainConfig
-from transport.solvers import solve_flow_map
+from transport.solvers import solve_flow_map, solve_guided_flow_map
 
 
 @torch.no_grad()
@@ -21,24 +21,48 @@ def predict(
     noise_video: Tensor,
     noise_audio: Tensor,
     integration_steps: int,
+    guidance: float = 1.0,
+    actions_present: bool = True,
 ) -> tuple[Tensor, Tensor]:
-    candidates = controls.shape[0]
+    candidates, n_futures = controls.shape[0], noise_video.shape[0]
+    rows = candidates * n_futures
     video, audio = objective.silence(video, audio)
     context_steps = objective.context_steps
-    conditioned = objective.encode_actions(controls, torch.ones(candidates, dtype=torch.long, device=controls.device))
-    context_video = repeat(video[:, :context_steps], "one ... -> (one candidate) ...", candidate=candidates)
+    expanded = repeat(controls, "candidate time control -> (candidate future) time control", future=n_futures)
+    present = torch.full((rows,), int(actions_present), dtype=torch.long, device=controls.device)
+    conditioned = objective.encode_actions(expanded, present)
+    context_video = repeat(video[:, :context_steps], "one ... -> (one row) ...", row=rows)
     audio_context_steps = context_steps + objective.audio_history_steps
-    context_audio = repeat(audio[:, :audio_context_steps], "one ... -> (one candidate) ...", candidate=candidates)
-    sampled_video, sampled_audio = solve_flow_map(
-        objective.predictor,
-        noise_video.expand(candidates, *noise_video.shape[1:]),
-        noise_audio.expand(candidates, *noise_audio.shape[1:]),
-        context_video,
-        context_audio,
-        conditioned[:, context_steps:],
-        objective.transport.time_grid(integration_steps, noise_video),
-        conditioned[:, :context_steps],
-    )
+    context_audio = repeat(audio[:, :audio_context_steps], "one ... -> (one row) ...", row=rows)
+    video_noise = repeat(noise_video, "future ... -> (candidate future) ...", candidate=candidates)
+    audio_noise = repeat(noise_audio, "future ... -> (candidate future) ...", candidate=candidates)
+    grid = objective.transport.time_grid(integration_steps, noise_video)
+    if guidance == 1.0:
+        sampled_video, sampled_audio = solve_flow_map(
+            objective.predictor,
+            video_noise,
+            audio_noise,
+            context_video,
+            context_audio,
+            conditioned[:, context_steps:],
+            grid,
+            conditioned[:, :context_steps],
+        )
+    else:
+        null = objective.encode_actions(expanded, torch.zeros(rows, dtype=torch.long, device=controls.device))
+        sampled_video, sampled_audio = solve_guided_flow_map(
+            objective.predictor,
+            video_noise,
+            audio_noise,
+            context_video,
+            context_audio,
+            conditioned[:, context_steps:],
+            null[:, context_steps:],
+            grid,
+            conditioned[:, :context_steps],
+            null[:, :context_steps],
+            guidance,
+        )
     return objective.transport.video_frames(sampled_video, context_video), sampled_audio
 
 
@@ -49,6 +73,7 @@ def plan_cost(
     audio: Tensor,
     context_steps: int,
     modality: CostModality,
+    n_futures: int,
 ) -> Tensor:
     video_cost = (predicted[0] - video[:, context_steps:]).square().mean(dim=(1, 2, 3))
     audio_cost = (
@@ -61,11 +86,12 @@ def plan_cost(
     )
     match modality:
         case "video":
-            return video_cost
+            cost = video_cost
         case "audio":
-            return audio_cost
+            cost = audio_cost
         case "audio_video":
-            return video_cost + audio_cost
+            cost = video_cost + audio_cost
+    return rearrange(cost, "(candidate future) -> candidate future", future=n_futures).mean(dim=1)
 
 
 def candidate_controls(
@@ -105,10 +131,14 @@ def search(
     normalized_video = objective.normalizer.normalize_video(video)
     normalized_audio = objective.prepare_audio(objective.normalizer.normalize_audio(audio))
     noise_video = torch.randn(
-        (1, actions.shape[0] - context_steps, *video.shape[2:]), generator=generator, device=video.device
+        (settings.n_futures, actions.shape[0] - context_steps, *video.shape[2:]),
+        generator=generator,
+        device=video.device,
     )
     noise_audio = torch.randn(
-        (1, actions.shape[0] - context_steps, normalized_audio.shape[-1]), generator=generator, device=video.device
+        (settings.n_futures, actions.shape[0] - context_steps, normalized_audio.shape[-1]),
+        generator=generator,
+        device=video.device,
     )
     probabilities = repeat(prior, "button -> chunk button", chunk=chunks).clone()
     mean = torch.zeros(chunks, 2, device=video.device)
@@ -141,6 +171,7 @@ def search(
                     normalized_audio,
                     context_steps,
                     modality,
+                    settings.n_futures,
                 )
                 for group in controls.split(settings.candidate_batch)
             ]
@@ -167,6 +198,7 @@ def search(
         normalized_audio,
         context_steps,
         modality,
+        settings.n_futures,
     )[0]
     held = repeat(actions[context_steps - 1], "control -> time control", time=actions.shape[0] - context_steps)
     return {
@@ -234,21 +266,43 @@ def main(run: Path, checkpoint: Path, cache: Path, settings: ActionSearchConfig)
             modalities = ("audio",)
         case "audio_visual":
             modalities = ("video", "audio", "audio_video")
+    modalities = modalities if settings.modalities is None else settings.modalities
     summary: dict[str, float] = {"clips": float(len(clips)), "buttons": float(buttons.numel())}
-    for modality in modalities:
-        generator = torch.Generator(device=device).manual_seed(settings.seed)
-        results = []
-        for index, clip in enumerate(clips):
-            clip = {name: tensor.to(device).float() for name, tensor in clip.items()}
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bfloat16):
-                results.append(search(objective, clip, buttons, prior, settings, modality, generator))
-            if index % 16 == 0:
-                print(f"{modality} clip {index}/{len(clips)}", flush=True)
-        scores = control_scores(results, buttons, settings.chunk_steps, settings.minimum_motion)
-        summary.update({f"{modality}/{name}": value for name, value in scores.items()})
+    swap = None if settings.swap_cache is None else CachedClipDataset(Path(settings.swap_cache))
+    for variant in settings.audio_variants:
+        for modality in modalities if variant == "true" else ("video",):
+            generator = torch.Generator(device=device).manual_seed(settings.seed)
+            results = []
+            for index, clip in enumerate(clips):
+                clip = {name: tensor.to(device).float() for name, tensor in clip.items()}
+                match variant:
+                    case "shuffled":
+                        source = clips[(index + 1) % len(clips)]["audio"]
+                    case "swapped":
+                        assert swap is not None, "swapped audio needs swap_cache"
+                        source = swap[index % len(swap)]["audio"][-clip["audio"].shape[0] :]
+                    case "true" | "muted":
+                        source = clip["audio"]
+                audio = context_audio_variant(
+                    objective,
+                    clip["audio"][None],
+                    "swapped" if variant == "shuffled" else variant,
+                    source.to(device).float()[None],
+                )[0]
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bfloat16):
+                    results.append(
+                        search(objective, {**clip, "audio": audio}, buttons, prior, settings, modality, generator)
+                    )
+                if index % 16 == 0:
+                    print(f"{variant} {modality} clip {index}/{len(clips)}", flush=True)
+            scores = control_scores(results, buttons, settings.chunk_steps, settings.minimum_motion)
+            prefix = modality if variant == "true" else f"audio_{variant}/{modality}"
+            summary.update({f"{prefix}/{name}": value for name, value in scores.items()})
     for name, value in summary.items():
         print(f"{name}: {value:.4f}", flush=True)
-    save_summary(summary, checkpoint, "action_inference", cache)
+    save_summary(
+        summary, checkpoint, "action_inference" if settings.tag is None else f"action_inference_{settings.tag}", cache
+    )
 
 
 if __name__ == "__main__":
@@ -257,6 +311,18 @@ if __name__ == "__main__":
     parser.add_argument("checkpoint")
     parser.add_argument("cache", type=Path)
     parser.add_argument("overrides", nargs="*")
+    parser.add_argument("--audio-variants", nargs="+", default=["true"])
+    parser.add_argument("--swap-cache")
+    parser.add_argument("--modalities", nargs="+")
+    parser.add_argument("--tag")
     args = parser.parse_args()
-    settings = ActionSearchConfig.model_validate(dict(override.split("=", 1) for override in args.overrides))
+    settings = ActionSearchConfig.model_validate(
+        {
+            **dict(override.split("=", 1) for override in args.overrides),
+            "audio_variants": args.audio_variants,
+            "swap_cache": args.swap_cache,
+            "modalities": args.modalities,
+            "tag": args.tag,
+        }
+    )
     main(args.run, resolve_checkpoint(args.run, args.checkpoint), args.cache, settings)

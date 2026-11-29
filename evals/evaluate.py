@@ -42,7 +42,7 @@ def flow_losses(
 
 @torch.no_grad()
 def main(
-    run: Path, checkpoint: Path, clips: int, batch_size: int, workers: int, spread_clips: int, members: int
+    run: Path, checkpoint: Path, clips: int, batch_size: int, workers: int, spread_clips: int, n_futures: int
 ) -> None:
     config = PretrainConfig.model_validate_json((run / "config.json").read_text())
     device = torch.device("cuda")
@@ -74,7 +74,7 @@ def main(
                     ensemble_errors(
                         objectives["ema"],
                         {key: tensor.to(device) for key, tensor in chunk.items()},
-                        members,
+                        n_futures,
                         16,
                         seed=start,
                     )
@@ -107,7 +107,7 @@ if __name__ == "__main__":
     parser.add_argument("--clips", type=int, default=256)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--spread-clips", type=int, default=16)
-    parser.add_argument("--members", type=int, default=8)
+    parser.add_argument("--n-futures", type=int, default=8)
     parser.add_argument("--workers", type=int, default=int(os.environ.get("SLURM_CPUS_PER_TASK", "8")) - 2)
     args = parser.parse_args()
     main(
@@ -117,5 +117,5 @@ if __name__ == "__main__":
         args.batch_size,
         args.workers,
         args.spread_clips,
-        args.members,
+        args.n_futures,
     )

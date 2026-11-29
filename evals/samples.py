@@ -4,8 +4,26 @@ import torch
 from einops import rearrange, repeat
 from torch import Tensor
 from transformers.trainer_utils import get_last_checkpoint
+from evals.eval_types import AudioVariant
 from training.objective import WorldModelObjective
 from transport.solvers import solve_flow_map
+
+
+def context_audio_variant(
+    objective: WorldModelObjective, audio: Tensor, variant: AudioVariant, swap: Tensor | None
+) -> Tensor:
+    context = objective.context_steps + objective.audio_history_steps
+    match variant:
+        case "true":
+            return audio
+        case "muted":
+            replacement = objective.normalizer.audio.mean.to(audio).expand_as(audio)
+        case "shuffled":
+            replacement = audio[torch.roll(torch.arange(audio.shape[0], device=audio.device), 1)]
+        case "swapped":
+            assert swap is not None and swap.shape == audio.shape, "swapped audio needs a matching swap cache"
+            replacement = swap.to(audio)
+    return torch.cat((replacement[:, :context], audio[:, context:]), dim=1)
 
 
 def kept_steps(name: str, steps: int, history_steps: int) -> int:
@@ -63,12 +81,12 @@ def save_summary(summary: dict[str, object], checkpoint: Path, evaluation: str, 
 
 
 def ensemble_crps(samples: Tensor, target: Tensor) -> Tensor:
-    members = samples.shape[0]
+    n_futures = samples.shape[0]
     skill = (samples - target).abs().mean(dim=0)
     ordered = samples.sort(dim=0).values
-    ranks = torch.arange(1, members + 1, device=samples.device, dtype=samples.dtype)
-    weights = (2 * ranks - members - 1).view(members, *([1] * (samples.dim() - 1)))
-    dispersion = (weights * ordered).sum(dim=0) / (members * members)
+    ranks = torch.arange(1, n_futures + 1, device=samples.device, dtype=samples.dtype)
+    weights = (2 * ranks - n_futures - 1).view(n_futures, *([1] * (samples.dim() - 1)))
+    dispersion = (weights * ordered).sum(dim=0) / (n_futures * n_futures)
     return skill - dispersion
 
 
@@ -76,30 +94,32 @@ def ensemble_crps(samples: Tensor, target: Tensor) -> Tensor:
 def ensemble_errors(
     objective: WorldModelObjective,
     batch: dict[str, Tensor],
-    members: int,
+    n_futures: int,
     integration_steps: int,
     seed: int,
 ) -> dict[str, Tensor]:
     batch = {name: batch[name] for name in ("video", "audio", "actions", "action_present")}
     clips = batch["video"].shape[0]
-    repeated = {name: repeat(tensor, "clip ... -> (member clip) ...", member=members) for name, tensor in batch.items()}
+    repeated = {
+        name: repeat(tensor, "clip ... -> (future clip) ...", future=n_futures) for name, tensor in batch.items()
+    }
     result = {name: tensor.float() for name, tensor in rollout(objective, repeated, integration_steps, seed).items()}
     totals: dict[str, Tensor] = {}
     for modality, reduce in (("video", (0, 2, 3)), ("audio", (0, 2))):
-        predicted = rearrange(result[f"predicted_{modality}"], "(member clip) ... -> member clip ...", member=members)
+        predicted = rearrange(result[f"predicted_{modality}"], "(future clip) ... -> future clip ...", future=n_futures)
         target = result[f"true_{modality}"][:clips]
         persistence = result[f"context_{modality}"][:clips, -1:].expand_as(target)
-        member_errors = (predicted - target).square().mean(dim=tuple(axis + 1 for axis in reduce[1:]))
+        future_errors = (predicted - target).square().mean(dim=tuple(axis + 1 for axis in reduce[1:]))
         ensemble_mean = predicted.mean(dim=0)
         spread = predicted.var(dim=0, unbiased=True).mean(dim=reduce).sqrt()
         skill = (ensemble_mean - target).square().mean(dim=reduce).sqrt()
         totals[f"{modality}_crps"] = ensemble_crps(predicted, target).mean(dim=reduce)
         totals[f"{modality}_copy_mae"] = (persistence - target).abs().mean(dim=reduce)
         totals[f"{modality}_copy_mse"] = (persistence - target).square().mean(dim=reduce)
-        totals[f"{modality}_single_mse"] = member_errors.mean(dim=(0, 1))
-        totals[f"{modality}_best_of_n_mse"] = member_errors.min(dim=0).values.mean(dim=0)
+        totals[f"{modality}_single_mse"] = future_errors.mean(dim=(0, 1))
+        totals[f"{modality}_best_of_n_mse"] = future_errors.min(dim=0).values.mean(dim=0)
         totals[f"{modality}_ensemble_mean_mse"] = skill.square()
-        totals[f"{modality}_spread"] = spread * ((members + 1) / members) ** 0.5 / skill
+        totals[f"{modality}_spread"] = spread * ((n_futures + 1) / n_futures) ** 0.5 / skill
     return totals
 
 
