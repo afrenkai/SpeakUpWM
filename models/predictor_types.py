@@ -1,0 +1,4 @@
+from models.mixture_of_states import MixtureOfStatesPredictor
+from models.world_model import AudioVisualFlowPredictor
+
+type FlowPredictor = AudioVisualFlowPredictor | MixtureOfStatesPredictor

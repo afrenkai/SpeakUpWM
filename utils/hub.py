@@ -52,7 +52,7 @@ class SpeakUp(PreTrainedModel):
 
     @torch.no_grad()
     def encode(self, frames: Tensor, waveform: Tensor) -> tuple[Tensor, Tensor]:
-        return self.encoder.encode(frames, waveform)
+        return self.encoder.encode((frames.clamp(0, 1) * 255).round().to(torch.uint8), waveform)
 
     @torch.no_grad()
     def rollout(

@@ -8,25 +8,25 @@ def figure_out_backend() -> AttentionBackend:
     mayb someth built in, but this took 30s to write
     """
     if not torch.cuda.is_available():
-        return 'sdpa'
+        return "sdpa"
     else:
 
         device = torch.cuda.current_device()
         match torch.cuda.get_device_capability(device)[0]:
             case 8:
-                return 'flex'
+                return "flex"
             case 9:
-                #on hopper, can use fa4 + flexattn
-                return 'flex_flash'
+                # on hopper, can use fa4 + flexattn
+                return "flex_flash"
             case 10:
-                return 'flex'
+                return "flex"
             case 11:
-                return 'sdpa'
+                return "sdpa"
             case 12:
-                return 'flex'
+                return "flex"
             case _:
-                return 'sdpa'
+                return "sdpa"
+
 
 if __name__ == "__main__":
     print(figure_out_backend())
-

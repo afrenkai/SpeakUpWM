@@ -6,7 +6,7 @@ from gram_newton_schulz_ampere import Muon as AmpereGramMuon
 from torch import Tensor, nn
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LambdaLR
-from transformers import get_cosine_with_min_lr_schedule_with_warmup
+from transformers import get_cosine_with_min_lr_schedule_with_warmup, get_wsd_schedule
 from models.transformers import AdaptiveAttentionBlock
 from training.training_types import OptimizerConfig
 
@@ -113,6 +113,16 @@ def warmup_ema_update(decay: float) -> Callable[[list[Tensor], list[Tensor], Ten
 
 
 def build_schedule(optimizer: Optimizer, config: OptimizerConfig, total_steps: int) -> LambdaLR:
-    return get_cosine_with_min_lr_schedule_with_warmup(
-        optimizer, config.warmup_steps, total_steps, min_lr_rate=config.final_learning_rate_fraction
-    )
+    match config.schedule:
+        case "cosine":
+            return get_cosine_with_min_lr_schedule_with_warmup(
+                optimizer, config.warmup_steps, total_steps, min_lr_rate=config.final_learning_rate_fraction
+            )
+        case "wsd":
+            return get_wsd_schedule(
+                optimizer,
+                config.warmup_steps,
+                round(config.decay_fraction * total_steps),
+                num_training_steps=total_steps,
+                min_lr_ratio=config.final_learning_rate_fraction,
+            )

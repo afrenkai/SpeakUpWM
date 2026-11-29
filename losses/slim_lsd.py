@@ -4,7 +4,7 @@ from einops import rearrange
 from jaxtyping import Float, jaxtyped
 from torch import Tensor
 from torch.nn.attention import SDPBackend, sdpa_kernel
-from models.world_model import AudioVisualFlowPredictor
+from models.predictor_types import FlowPredictor
 from transport.flow import AudioVisualFlowTransport
 from transport.solvers import flow_map_jump
 
@@ -12,7 +12,7 @@ from transport.solvers import flow_map_jump
 @jaxtyped(typechecker=beartype)
 def slim_lsd_loss(
     transport: AudioVisualFlowTransport,
-    predictor: AudioVisualFlowPredictor,
+    predictor: FlowPredictor,
     video_latents: Float[Tensor, "batch time patch video_feature"],
     audio_latents: Float[Tensor, "batch audio_time audio_feature"],
     context_steps: int,
