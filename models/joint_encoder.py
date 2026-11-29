@@ -1,7 +1,7 @@
 import torch
 from beartype import beartype
 from einops import rearrange
-from jaxtyping import Float, jaxtyped
+from jaxtyping import Float, UInt8, jaxtyped
 from torch import Tensor, nn
 from torchaudio.functional import resample
 from models.audio.audiomosaic import AudioMosaicEncoder
@@ -140,7 +140,7 @@ class JointEncoder(nn.Module):
     @jaxtyped(typechecker=beartype)
     def encode_video(
         self,
-        frames: Float[Tensor, "batch frame video_channel height width"],
+        frames: UInt8[Tensor, "batch frame video_channel height width"],
     ) -> Float[Tensor, "batch time patch video_feature"]:
         config = self.config
         assert not self.training and not self.video_encoder.training
@@ -157,7 +157,7 @@ class JointEncoder(nn.Module):
     @jaxtyped(typechecker=beartype)
     def encode(
         self,
-        frames: Float[Tensor, "batch frame video_channel height width"],
+        frames: UInt8[Tensor, "batch frame video_channel height width"],
         waveform: Float[Tensor, "batch audio_channel sample"],
     ) -> tuple[
         Float[Tensor, "batch time patch video_feature"],

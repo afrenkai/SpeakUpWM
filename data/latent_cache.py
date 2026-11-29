@@ -81,6 +81,7 @@ def write_shards(
     batch_size: int,
     workers: int,
     device: torch.device,
+    swap_channels: bool,
 ) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     for shard_start in range(start, min(start + count, len(dataset)), shard_clips):
@@ -90,7 +91,10 @@ def write_shards(
         indices = range(shard_start, min(shard_start + shard_clips, start + count, len(dataset)))
         parts: dict[str, list[Tensor]] = {"video": [], "audio": [], "actions": [], "action_present": []}
         for batch in DataLoader(Subset(dataset, indices), batch_size=batch_size, num_workers=workers):
-            video, audio = encoder.encode(batch["frames"].to(device), batch["waveform"].to(device))
+            waveform = batch["waveform"]
+            if swap_channels:
+                waveform = waveform[:, [1, 0, *range(2, waveform.shape[1])]]
+            video, audio = encoder.encode(batch["frames"].to(device), waveform.to(device))
             parts["video"].append(video.to(torch.bfloat16).cpu())
             parts["audio"].append(audio.to(torch.bfloat16).cpu())
             parts["actions"].append(batch["actions"].to(torch.float16))
@@ -113,6 +117,7 @@ def main(
     source: str,
     per_label: int,
     labels: list[str],
+    swap_channels: bool,
     overrides: list[str],
 ) -> None:
     config = PretrainConfig.model_validate(load_run_settings(config_path, overrides))
@@ -122,7 +127,13 @@ def main(
     assert config.data.latent_cache is not None
     output = Path(config.data.latent_cache)
     layout = ControlLayout()
-    settings = {"shard_clips": 1024, "batch_size": 32, "workers": config.data.workers, "device": device}
+    settings = {
+        "shard_clips": 1024,
+        "batch_size": 32,
+        "workers": config.data.workers,
+        "device": device,
+        "swap_channels": swap_channels,
+    }
     if windows is not None:
         table = pandas.read_parquet(windows)
         table = table[table.label.isin(labels)]
@@ -137,8 +148,9 @@ def main(
             print(f"{label}: {len(chosen)} of {len(readable)} windows readable", flush=True)
             examples = [example for index, example in enumerate(examples) if readable[index]]
             dataset = WindowDataset(examples, chosen.start.tolist(), *arguments)
-            write_shards(dataset, encoder, cue_root / f"{source}_{label}", 0, len(dataset), **settings)
-            chosen.to_parquet(cue_root / f"{source}_{label}" / "windows.parquet", index=False)
+            directory = cue_root / (f"{source}_{label}_swapped" if swap_channels else f"{source}_{label}")
+            write_shards(dataset, encoder, directory, 0, len(dataset), **settings)
+            chosen.to_parquet(directory / "windows.parquet", index=False)
         return
     if split == "train":
         dataset = build_dataset(config.data, encoder_config, config.encoder.total_frames, layout)
@@ -174,6 +186,7 @@ if __name__ == "__main__":
     parser.add_argument("--source", default="opencs2")
     parser.add_argument("--per-label", type=int, default=512)
     parser.add_argument("--labels", nargs="+", default=["cue", "silent", "none"])
+    parser.add_argument("--swap-channels", action="store_true")
     parser.add_argument("overrides", nargs="*")
     args = parser.parse_args()
     main(
@@ -185,5 +198,6 @@ if __name__ == "__main__":
         args.source,
         args.per_label,
         args.labels,
+        args.swap_channels,
         args.overrides,
     )

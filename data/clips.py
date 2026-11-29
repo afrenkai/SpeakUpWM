@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import fsspec
 import numpy as np
+import pandas
 import pyarrow.parquet
 import torch
 from torch import Tensor
@@ -117,7 +118,12 @@ class AVDataset(Dataset, ABC):
 
     @abstractmethod
     def sample(
-        self, example_index: int, generator: torch.Generator, start: float | None = None
+        self,
+        example_index: int,
+        generator: torch.Generator,
+        start: float | None = None,
+        frames: int | None = None,
+        anchored: bool = False,
     ) -> dict[str, Tensor] | None: ...
 
     def __getitem__(self, index: int) -> dict[str, Tensor]:
@@ -177,29 +183,42 @@ class WorldModelDataset(AVDataset):
         return torch.cat((waveform, waveform.new_zeros(self.waveform_channels - 2, waveform.shape[-1])))
 
     def read_clip(
-        self, example_index: int, generator: torch.Generator, start: float | None = None
+        self,
+        example_index: int,
+        generator: torch.Generator,
+        start: float | None = None,
+        frames: int | None = None,
+        anchored: bool = False,
     ) -> tuple[Tensor, Tensor, float] | None:
+        count = self.total_frames if frames is None else frames
+        duration = count / self.video_rate
+        samples = round(duration * self.sample_rate)
+        margin = 1 / self.video_rate
         try:
             media = self.media(example_index)
             video = self.video_decoder(media, self.image_size)
             audio = self.audio_decoder(example_index, media)
             begin, end = shared_bounds(audio, video)
             available = end - begin
-            if available < self.duration + 0.2:
+            if available < duration + margin:
                 return None
             if start is None:
-                start = begin + 0.05 + float(torch.rand(1, generator=generator)) * (available - self.duration - 0.15)
-            if start < begin or start + self.duration > end:
+                start = begin + float(torch.rand(1, generator=generator)) * (available - duration - margin)
+            elif anchored:
+                start = begin + start
+            if start < begin or start + duration + margin > end:
                 return None
-            timestamps = [start + (frame + 1) / self.video_rate for frame in range(self.total_frames)]
-            frames = video.get_frames_played_at(seconds=timestamps).data.float() / 255
-            waveform = audio.get_samples_played_in_range(start_seconds=start, stop_seconds=start + self.duration).data
+            timestamps = [start + (frame + 1) / self.video_rate for frame in range(count)]
+            video_frames = video.get_frames_played_at(seconds=timestamps).data
+            waveform = audio.get_samples_played_in_range(
+                start_seconds=start, stop_seconds=start + duration + margin
+            ).data
         except (RuntimeError, ValueError, IndexError):
             return None
-        if waveform.shape[-1] < self.samples:
+        if waveform.shape[-1] < samples:
             return None
         history = self.audio_history(audio, start, waveform.shape[0])
-        return frames, self.waveform_layout(torch.cat((history, waveform[:, : self.samples]), dim=-1)), start
+        return video_frames, self.waveform_layout(torch.cat((history, waveform[:, :samples]), dim=-1)), start
 
     def audio_history(self, audio: AudioDecoder, start: float, channels: int) -> Tensor:
         if not self.history_samples or start <= 0:
@@ -231,9 +250,14 @@ class WorldModelDataset(AVDataset):
             return None
 
     def sample(
-        self, example_index: int, generator: torch.Generator, start: float | None = None
+        self,
+        example_index: int,
+        generator: torch.Generator,
+        start: float | None = None,
+        frames: int | None = None,
+        anchored: bool = False,
     ) -> dict[str, Tensor] | None:
-        clip = self.read_clip(example_index, generator, start)
+        clip = self.read_clip(example_index, generator, start, frames, anchored)
         if clip is None:
             return None
         frames, waveform, start = clip
@@ -285,14 +309,66 @@ class WindowDataset(WorldModelDataset):
         return sample
 
 
+class SegmentDataset(WorldModelDataset):
+    def __init__(
+        self,
+        examples: list[AVExample],
+        segments: np.ndarray,
+        config: DatasetConfig,
+        encoder: FrozenEncoderConfig,
+        total_frames: int,
+        window_frames: int,
+        layout: ControlLayout,
+    ) -> None:
+        super().__init__(examples, None, config, encoder, total_frames, layout)
+        self.segments = segments
+        self.window_frames = window_frames
+        self.step_samples = encoder.step_samples
+
+    def __len__(self) -> int:
+        return len(self.segments)
+
+    def padded(self, sample: dict[str, Tensor], windows: int) -> dict[str, Tensor]:
+        missing = self.total_frames - sample["frames"].shape[0]
+        frames = torch.cat((sample["frames"], sample["frames"][-1:].expand(missing, -1, -1, -1)))
+        waveform = torch.nn.functional.pad(sample["waveform"], (0, missing * self.step_samples))
+        return sample | {"frames": frames, "waveform": waveform, "windows": torch.tensor(windows, dtype=torch.int64)}
+
+    def __getitem__(self, index: int) -> dict[str, Tensor]:
+        generator = torch.Generator().manual_seed(self.config.seed * 1_000_067 + index)
+        for attempt in range(self.config.attempts):
+            example_index, start, windows = self.segments[(index + attempt * 7919) % len(self.segments)]
+            frames = self.window_frames + self.config.window_stride * (int(windows) - 1)
+            sample = self.sample(int(example_index), generator, float(start), frames, anchored=True)
+            if sample is not None:
+                return self.padded(sample, int(windows))
+        raise RuntimeError(f"No readable segment near {index} after {self.config.attempts} tries")
+
+
+def example_bounds(dataset: WorldModelDataset, example_index: int) -> float:
+    try:
+        media = dataset.media(example_index)
+        begin, end = shared_bounds(dataset.audio_decoder(example_index, media), dataset.video_decoder(media, 64))
+    except (RuntimeError, ValueError, IndexError):
+        return -1.0
+    return end - begin
+
+
 # this is more for CPU sanity checks, but we can also use it for "smoke tests" on GPU I guess
 class SyntheticWorldModelDataset(WorldModelDataset):
     def read_clip(
-        self, example_index: int, generator: torch.Generator, start: float | None = None
+        self,
+        example_index: int,
+        generator: torch.Generator,
+        start: float | None = None,
+        frames: int | None = None,
+        anchored: bool = False,
     ) -> tuple[Tensor, Tensor, float] | None:
+        count = self.total_frames if frames is None else frames
+        samples = round(count / self.video_rate * self.sample_rate)
         return (
-            torch.rand(self.total_frames, 3, self.image_size, self.image_size, generator=generator),
-            self.waveform_layout(0.1 * torch.randn(2, self.history_samples + self.samples, generator=generator)),
+            torch.randint(0, 256, (count, 3, self.image_size, self.image_size), generator=generator).to(torch.uint8),
+            self.waveform_layout(0.1 * torch.randn(2, self.history_samples + samples, generator=generator)),
             0.0,
         )
 
@@ -310,6 +386,50 @@ def build_dataset(
             [AVExample("synthetic", "synthetic")], None, config, encoder, total_frames, layout
         )
     return WorldModelDataset(*training_examples(config), config, encoder, total_frames, layout)
+
+
+def segment_table(durations: np.ndarray, segment_frames: int, window_frames: int, stride: int, rate: int) -> np.ndarray:
+    full_windows = (segment_frames - window_frames) // stride + 1
+    usable = (durations - 1 / rate).clip(min=0)
+    counts = np.floor(usable * rate / segment_frames).astype(np.int64)
+    tails = (np.floor((usable * rate - counts * segment_frames - window_frames) / stride) + 1).clip(0, full_windows - 1)
+    owners = np.repeat(np.arange(len(durations)), counts)
+    starts = segment_frames / rate * (np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts))
+    tailed = np.flatnonzero(tails > 0)
+    return np.concatenate(
+        (
+            np.stack((owners, starts, np.full(len(owners), full_windows)), axis=1),
+            np.stack((tailed, counts[tailed] * segment_frames / rate, tails[tailed]), axis=1),
+        )
+    )
+
+
+def build_segment_dataset(
+    config: DatasetConfig, encoder: FrozenEncoderConfig, window_frames: int, layout: ControlLayout
+) -> SegmentDataset:
+    assert config.segment_frames is not None and config.durations is not None
+    generator = np.random.default_rng(config.seed)
+    examples: list[AVExample] = []
+    parts = []
+    for name, source in config.sources.items():
+        if source.weight <= 0:
+            continue
+        table = pandas.read_parquet(f"{config.durations}/{name}_train.parquet")
+        segments = segment_table(
+            table.duration.to_numpy(), config.segment_frames, window_frames, config.window_stride, encoder.video_rate
+        )
+        segments[:, 0] += len(examples)
+        whole, fraction = divmod(source.repeats, 1.0)
+        parts.extend([segments] * int(whole) + [segments[generator.random(len(segments)) < fraction]])
+        examples.extend(key_examples(name, source, table.key.tolist()))
+        print(
+            f"{name}: {len(table)} recordings, {len(np.unique(segments[:, 0]))} used, {len(segments)} segments, "
+            f"{int(segments[:, 2].sum())} windows, repeats {source.repeats}",
+            flush=True,
+        )
+    return SegmentDataset(
+        examples, np.concatenate(parts), config, encoder, config.segment_frames, window_frames, layout
+    )
 
 
 def build_evaluation_datasets(

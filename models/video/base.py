@@ -3,7 +3,7 @@ from typing import Self
 import torch
 from beartype import beartype
 from einops import rearrange
-from jaxtyping import Float, jaxtyped
+from jaxtyping import Float, UInt8, jaxtyped
 from torch import Tensor, nn
 from torch.nn import functional
 from models.encoder_types import FrozenEncoderConfig
@@ -30,10 +30,10 @@ class VideoEncoder(nn.Module, ABC):
     @torch.no_grad()
     @jaxtyped(typechecker=beartype)
     def forward(
-        self, frames: Float[Tensor, "batch time channel height width"]
+        self, frames: UInt8[Tensor, "batch time channel height width"]
     ) -> Float[Tensor, "batch time patch feature"]:
         size = self.input_size
-        flat = rearrange(frames.float(), "batch time channel height width -> (batch time) channel height width")
+        flat = rearrange(frames.float() / 255, "batch time channel height width -> (batch time) channel height width")
         if flat.shape[-2:] != (size, size):
             flat = functional.interpolate(flat, size=(size, size), mode="bilinear", align_corners=False)
         features = self.features(flat)

@@ -1,3 +1,4 @@
+from typing import Literal
 import numpy as np
 from pydantic import Field, NonNegativeFloat, NonNegativeInt, PositiveFloat, PositiveInt
 from configs.config_types import FrozenModel
@@ -14,6 +15,7 @@ class SourceConfig(FrozenModel):
     ambisonic: str | None = None
     actions: str | None = None
     weight: NonNegativeFloat = 0.0
+    repeats: NonNegativeFloat = 1.0
 
 
 class DatasetConfig(FrozenModel):
@@ -22,7 +24,16 @@ class DatasetConfig(FrozenModel):
     synthetic: bool = False
     # better to do Path type here???
     latent_cache: str | None = None
+    encode_online: bool = False
+    durations: str | None = None
+    segment_frames: PositiveInt | None = None
+    window_stride: PositiveInt = 16
+    shuffle_windows: PositiveInt = 96
     cue_cache: str | None = None
+    cue_windows: str | None = None
+    cue_source: str = "opencs2"
+    cue_labels: tuple[str, ...] = ("cue",)
+    train_caches: tuple[str, ...] = ()
     cue_period: int = Field(default=0, ge=0)
     clips: PositiveInt
     validation_clips: NonNegativeInt = 0
@@ -48,10 +59,17 @@ class ActionClipConfig(FrozenModel):
 
 class CueConfig(FrozenModel):
     tick_rate: PositiveInt = 64
+    video_rate: PositiveInt = 10
     context_seconds: PositiveFloat = 3.6
     target_seconds: PositiveFloat = 2.8
     history_seconds: NonNegativeFloat = 0.0
     onset_into_target: NonNegativeFloat = 1.0
+    anchor: Literal["engagement", "reaction"] = "engagement"
+    reaction_quiet_rate: PositiveFloat = 60.0
+    reaction_smoothing_seconds: PositiveFloat = 0.1
+    reaction_quiet_seconds: PositiveFloat = 0.3
+    reaction_minimum_degrees: PositiveFloat = 45.0
+    reaction_lead_seconds: NonNegativeFloat = 0.0
     view_half_yaw: PositiveFloat = 53.0
     view_half_pitch: PositiveFloat = 30.0
     aim_degrees: PositiveFloat = 8.0
