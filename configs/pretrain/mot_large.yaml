@@ -1,0 +1,12 @@
+inherit: [mos_large.yaml]
+
+model:
+  mixture_of_states: null
+  mixture_of_transformers: true
+
+trainer:
+  output: ${oc.env:SPEAKUP_RUNS}/mot_large
+  eval_steps: 5000
+
+data:
+  workers: 6
