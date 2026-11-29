@@ -60,7 +60,7 @@ class ProbeCallback(TrainerCallback):
             }
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bfloat16):
                 for name, variant in probe_variants(batch, objective.normalizer).items():
-                    scores = clip_crps(objective, variant, self.config.members, self.config.integration_steps, index)
+                    scores = clip_crps(objective, variant, self.config.n_futures, self.config.integration_steps, index)
                     for metric in ("audio", "audio_copy", "video", "video_copy"):
                         collected.setdefault(f"{name}/{metric}", []).append(scores[metric].float().cpu())
         scores = {name: torch.cat(values) for name, values in collected.items()}

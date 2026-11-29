@@ -1,0 +1,17 @@
+inherit: [mvp_large_actions_av_turn.yaml]
+
+data:
+  train_caches:
+    - ${oc.env:SPEAKUP_LATENTS}/mvp_actions/cues_train/opencs2_cue
+    - ${oc.env:SPEAKUP_LATENTS}/mvp_actions/cues_train/opencs2_cue
+    - ${oc.env:SPEAKUP_LATENTS}/mvp_actions/cues_train/opencs2_silent
+    - ${oc.env:SPEAKUP_LATENTS}/mvp_actions/cues_train/opencs2_none
+
+objective:
+  modality_dropout: {audio_context: 0.0, video_context: 0.25}
+  late_target: {start: 8, weight: 3.0}
+
+trainer:
+  output: ${oc.env:SPEAKUP_RUNS}/mvp_large_actions_av_cue
+  initialize_from: ${oc.env:SPEAKUP_RUNS}/mvp_large_actions_av_turn/checkpoint-1500
+  max_steps: 1000

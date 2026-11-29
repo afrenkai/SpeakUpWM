@@ -1,0 +1,8 @@
+inherit: [mvp_large_actions_av_turn.yaml]
+
+objective:
+  mode: video_only
+  modality_dropout: {audio_context: 0.0, video_context: 0.0}
+
+trainer:
+  output: ${oc.env:SPEAKUP_RUNS}/mvp_large_actions_av_turn_video

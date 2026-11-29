@@ -11,6 +11,7 @@ encoder:
   audio_window_frames: 100
 
 objective:
+  modality_dropout: {audio_context: 0.0, video_context: 0.25}
   audio_step_pooling: false
   spatial_audio_target: true
 
