@@ -13,6 +13,7 @@ class ControlLayout(BaseModel):
     def dimension(self) -> int:
         return self.keyboard_count + len(self.mouse_buttons) + len(self.axis_names)
 
+
 # got this from loading parquet and seeing what everything maps to
 class Opencs2InputMap(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)

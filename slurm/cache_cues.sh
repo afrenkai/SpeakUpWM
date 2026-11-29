@@ -10,4 +10,4 @@
 #SBATCH --output=%x_%j.log
 set -e
 source slurm/environment.sh
-uv run --extra "$SPEAKUP_EXTRA" python -m data.latent_cache "$CONFIG" --split "${SPLIT:-validation}" --windows "$SPEAKUP_ROOT/opencs2_cues/windows_${SPLIT:-validation}.parquet" $ARGUMENTS
+uv run --extra "$SPEAKUP_EXTRA" python -m data.latent_cache "$CONFIG" --split "${SPLIT:-validation}" --windows "${WINDOWS:-$SPEAKUP_ROOT/opencs2_cues/windows_${SPLIT:-validation}.parquet}" $ARGUMENTS

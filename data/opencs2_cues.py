@@ -43,6 +43,26 @@ def relative_angles(state: RoundState, viewer: int, config: CueConfig) -> tuple[
     return yaw_error, pitch_error, distance
 
 
+def yaw_speed(yaw: np.ndarray, config: CueConfig) -> np.ndarray:
+    change = np.abs((np.diff(yaw, prepend=yaw[:1]) + 180.0) % 360.0 - 180.0) * config.tick_rate
+    width = max(1, round(config.reaction_smoothing_seconds * config.tick_rate))
+    return np.convolve(change, np.ones(width) / width, mode="same")
+
+
+def reaction_tick(speed: np.ndarray, onset: int, earliest: int, config: CueConfig) -> int | None:
+    length = max(1, round(config.reaction_quiet_seconds * config.tick_rate))
+    quiet = np.concatenate(([0], np.cumsum(speed < config.reaction_quiet_rate)))
+    ends = np.arange(max(earliest, length - 1), onset)
+    rotation = np.concatenate(([0.0], np.cumsum(speed / config.tick_rate)))
+    settled = ends[quiet[ends + 1] - quiet[ends + 1 - length] == length]
+    turning = settled[rotation[onset] - rotation[settled + 1] >= config.reaction_minimum_degrees]
+    return None if len(turning) == 0 else int(turning[-1]) + 1
+
+
+def turned_degrees(yaw: np.ndarray, start: int, stop: int) -> float:
+    return float(np.sum((np.diff(yaw[start : stop + 1]) + 180.0) % 360.0 - 180.0))
+
+
 def pov_windows(
     state: RoundState, viewer: int, capture_start: int, last_tick: int, kills: pandas.DataFrame, config: CueConfig
 ) -> list[dict[str, object]]:
@@ -62,13 +82,29 @@ def pov_windows(
     context, target = round(config.context_seconds * rate), round(config.target_seconds * rate)
     history = round(config.history_seconds * rate)
     lead = context + round(config.onset_into_target * rate)
+    frame_offsets = np.round(
+        np.arange(round((config.context_seconds + config.target_seconds) * config.video_rate))
+        * rate
+        / config.video_rate
+    ).astype(int)
+    any_in_view = in_view.any(axis=1)
+    speed = yaw_speed(state.yaw[:, viewer], config)
     usable = (state.ticks >= capture_start) & (state.ticks <= last_tick) & state.alive[:, viewer]
     windows = []
     for enemy in range(10):
         onsets = np.flatnonzero(engaged[:, enemy])
         gap = round(config.quiet_gap_seconds * rate)
         for onset in onsets[np.diff(onsets, prepend=-gap - 1) > gap]:
-            begin, end = onset - lead, onset - lead + context + target
+            reaction = reaction_tick(speed, onset, max(0, onset - target), config)
+            context_end = onset - lead + context
+            if config.anchor == "reaction":
+                if reaction is None:
+                    continue
+                context_end = reaction - round(config.reaction_lead_seconds * rate)
+            reaction = onset if reaction is None else reaction
+            begin, end = context_end - context, context_end + target
+            if onset >= end:
+                continue
             if begin - history < 0 or end > len(state.ticks) or not usable[begin - history : end].all():
                 continue
             listened = slice(begin - history, begin + context)
@@ -84,6 +120,12 @@ def pov_windows(
                     "enemy_slot": enemy,
                     "distance": float(distance[onset, enemy]),
                     "context_yaw_error": float(yaw_error[begin + context - 1, enemy]),
+                    "reaction_before_onset": float((onset - reaction) / rate),
+                    "reaction_turn_degrees": turned_degrees(state.yaw[:, viewer], reaction, onset),
+                    "onset_into_target": float((onset - begin - context) / rate),
+                    "frame_yaw_error": yaw_error[begin + frame_offsets, enemy].tolist(),
+                    "frame_enemy_in_view": in_view[begin + frame_offsets, enemy].tolist(),
+                    "frame_any_in_view": any_in_view[begin + frame_offsets].tolist(),
                 }
             )
     quiet = ~audible.any(axis=1) & ~engaged.any(axis=1)
@@ -104,6 +146,12 @@ def pov_windows(
                     "enemy_slot": -1,
                     "distance": float("nan"),
                     "context_yaw_error": float("nan"),
+                    "reaction_before_onset": float("nan"),
+                    "reaction_turn_degrees": float("nan"),
+                    "onset_into_target": float("nan"),
+                    "frame_yaw_error": [float("nan")] * len(frame_offsets),
+                    "frame_enemy_in_view": [False] * len(frame_offsets),
+                    "frame_any_in_view": any_in_view[begin + frame_offsets].tolist(),
                 }
             )
             picked += 1
@@ -156,8 +204,12 @@ if __name__ == "__main__":
     parser.add_argument("--context-seconds", type=float, default=3.6)
     parser.add_argument("--target-seconds", type=float, default=2.8)
     parser.add_argument("--history-seconds", type=float, default=0.0)
+    parser.add_argument("--anchor", choices=["engagement", "reaction"], default="engagement")
     args = parser.parse_args()
     timing = CueConfig(
-        context_seconds=args.context_seconds, target_seconds=args.target_seconds, history_seconds=args.history_seconds
+        context_seconds=args.context_seconds,
+        target_seconds=args.target_seconds,
+        history_seconds=args.history_seconds,
+        anchor=args.anchor,
     )
     main(args.root, args.split, args.output, timing)
