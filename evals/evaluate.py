@@ -1,121 +1,57 @@
 import argparse
-import os
+import json
 from pathlib import Path
 import torch
-import wandb
-from torch.utils.data import DataLoader, Dataset, default_collate
-from data.latent_cache import CachedClipDataset
-from evals.samples import ensemble_errors, ensemble_metrics
-from training.objective import WorldModelObjective, checkpoint_weights, restore_objective
-from training.training_types import PretrainConfig
-
-
-def flow_losses(
-    objectives: dict[str, WorldModelObjective],
-    dataset: Dataset,
-    name: str,
-    batch_size: int,
-    workers: int,
-    device: torch.device,
-) -> dict[str, float]:
-    # TODO: still don'y like this ugly string mangling since we pass obj as dict keys
-    # not sure how to fix best but when have time will fix surely...
-    parts = ("video_flow_loss", "audio_flow_loss")
-    totals = {f"{label}/{name}/{part}": 0.0 for label in objectives for part in parts}
-    batches = 0
-    for index, batch in enumerate(DataLoader(dataset, batch_size=batch_size, num_workers=workers)):
-        batch = {key: tensor.to(device) for key, tensor in batch.items()}
-        for label, objective in objectives.items():
-            with torch.random.fork_rng(devices=[device.index or 0]):
-                torch.manual_seed(index)
-                outputs = objective.flow_loss(
-                    objective.normalizer.normalize_video(batch["video"].float()),
-                    objective.normalizer.normalize_audio(batch["audio"].float()),
-                    batch["actions"],
-                    batch["action_present"],
-                )
-            for part in parts:
-                totals[f"{label}/{name}/{part}"] += outputs[part].item()
-        batches = index + 1
-    return {key: value / max(batches, 1) for key, value in totals.items()}
+from torch import Tensor
+from torch.utils.data import DataLoader
+from data.latents import LatentCacheDataset
+from utils.hub import SpeakUpModel
 
 
 @torch.no_grad()
-def main(
-    run: Path, checkpoint: Path, clips: int, batch_size: int, workers: int, spread_clips: int, members: int
-) -> None:
-    config = PretrainConfig.model_validate_json((run / "config.json").read_text())
-    device = torch.device("cuda")
-    step = int(checkpoint.name.removeprefix("checkpoint-"))
-    bfloat16 = config.trainer.precision == "bf16"
-    encoder_config = config.encoder.resolve(bfloat16=bfloat16)
-    objectives = {
-        label: restore_objective(config, encoder_config, checkpoint_weights(checkpoint, label == "ema"), device)
-        for label in ("raw", "ema")
-    }
-    assert config.data.latent_cache is not None
-    validation = {
-        directory.name: CachedClipDataset(directory, clips)
-        for directory in sorted((Path(config.data.latent_cache) / "validation").iterdir())
-    }
-    metrics: dict[str, float] = {"checkpoint_step": step}
-    for name, dataset in validation.items():
-        losses = flow_losses(objectives, dataset, name, batch_size, workers, device)
-        metrics.update(losses)
-        print(f"step {step} {name}: " + "  ".join(f"{key} {value:.4f}" for key, value in losses.items()), flush=True)
-
-    for name, dataset in validation.items():
-        count = min(spread_clips, len(dataset))
-        chunks = []
-        for start in range(0, count, 4):
-            chunk = default_collate([dataset[index] for index in range(start, min(start + 4, count))])
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bfloat16):
-                chunks.append(
-                    ensemble_errors(
-                        objectives["ema"],
-                        {key: tensor.to(device) for key, tensor in chunk.items()},
-                        members,
-                        16,
-                        seed=start,
-                    )
-                )
-        errors = {key: torch.stack([chunk[key] for chunk in chunks]).mean(dim=0) for key in chunks[0]}
-        metrics.update(ensemble_metrics(errors, f"ensemble_ema/{name}"))
-    print(
-        "ensemble " + "  ".join(f"{key} {value:.3f}" for key, value in metrics.items() if "ensemble_ema/" in key),
-        flush=True,
-    )
-
-    wandb.init(
-        project=config.trainer.wandb_project,
-        id=f"{run.name}-eval",
-        name=f"{run.name}-eval",
-        resume="allow",
-        dir=str(run),
-        config=config.model_dump(mode="json"),
-    )
-    wandb.define_metric("checkpoint_step")
-    wandb.define_metric("*", step_metric="checkpoint_step")
-    wandb.log(metrics)
-    wandb.finish()
+def main(repository: str, caches: list[Path], output: Path, clips: int, futures: int, steps: int) -> None:
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = SpeakUpModel.from_pretrained(repository).speakup.to(device)
+    context = model.context_steps
+    summary = {}
+    for cache in caches:
+        totals: dict[str, list[Tensor]] = {}
+        for index, batch in enumerate(DataLoader(LatentCacheDataset(cache, clips), batch_size=4)):
+            video, audio = model.normalize(batch["video"].to(device), batch["audio"].to(device))
+            with torch.random.fork_rng(devices=[device.index or 0] if device.type == "cuda" else []):
+                torch.manual_seed(index)
+                losses = model(video, audio)
+            predicted_video, predicted_audio = model.generate(
+                video[:, :context], audio[:, :context], futures, steps, index
+            )
+            stereo = slice(0, 2 * audio.shape[-1] // model.channels)
+            for name, predicted, full in (
+                ("video", predicted_video, video),
+                ("audio", predicted_audio[..., stereo], audio[..., stereo]),
+            ):
+                truth, persistence = full[:, context:], full[:, context - 1 : context].expand_as(full[:, context:])
+                skill = (predicted - truth[:, None]).abs().mean(dim=1)
+                ranks = torch.arange(1, futures + 1, device=device, dtype=predicted.dtype)
+                weights = (2 * ranks - futures - 1).view(1, futures, *([1] * (predicted.dim() - 2)))
+                spread = (weights * predicted.sort(dim=1).values).sum(dim=1) / futures**2
+                totals.setdefault(f"{name}_crps", []).append((skill - spread).mean())
+                totals.setdefault(f"{name}_copy_mae", []).append((persistence - truth).abs().mean())
+                totals.setdefault(f"{name}_flow_loss", []).append(losses[f"{name}_flow_loss"])
+        means = {name: torch.stack(values).mean().item() for name, values in totals.items()}
+        for name in ("video", "audio"):
+            means[f"{name}_crps_vs_copy"] = means[f"{name}_crps"] / means[f"{name}_copy_mae"]
+        summary[cache.name] = means
+    output.write_text(json.dumps(summary, indent=1))
+    print(json.dumps(summary, indent=1), flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("run", type=Path)
-    parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("caches", type=Path, nargs="+")
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--model", default="afrenkai/speakup")
     parser.add_argument("--clips", type=int, default=256)
-    parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--spread-clips", type=int, default=16)
-    parser.add_argument("--members", type=int, default=8)
-    parser.add_argument("--workers", type=int, default=int(os.environ.get("SLURM_CPUS_PER_TASK", "8")) - 2)
+    parser.add_argument("--futures", type=int, default=8)
+    parser.add_argument("--steps", type=int, default=16)
     args = parser.parse_args()
-    main(
-        args.run,
-        args.checkpoint,
-        args.clips,
-        args.batch_size,
-        args.workers,
-        args.spread_clips,
-        args.members,
-    )
+    main(args.model, args.caches, args.output, args.clips, args.futures, args.steps)

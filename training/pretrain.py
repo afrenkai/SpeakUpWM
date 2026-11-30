@@ -1,196 +1,98 @@
 import argparse
+import os
 from pathlib import Path
 import torch
-import torch.distributed as dist
-from torch.optim.swa_utils import AveragedModel
-from torch.utils.data import DataLoader, Dataset, Subset
+from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 from transformers import TrainingArguments
+from transformers.trainer_utils import get_last_checkpoint
 from configs.loading import load_run_settings
-from data.control_types import ControlLayout
-from data.latent_cache import CachedClipDataset, InterleavedClipDataset
-from models.encoder_types import FrozenEncoderConfig
-from models.normalization import AudioVisualNormalizer, RunningMoments
-from models.transformers import AdaptiveAttentionBlock
-from training.objective import WorldModelObjective, build_objective, checkpoint_weights
-from training.optimization import build_optimizer, build_schedule, warmup_ema_update
-from training.probe import ProbeCallback
-from training.trainer import (
-    EmaCallback,
-    SlimLsdCallback,
-    WorldModelTrainer,
-    start_run,
-    training_arguments,
-)
-from training.training_types import PretrainConfig
-
-
-def fit_normalizer(
-    dataset: Subset, batch_size: int, workers: int, device: torch.device, world: int
-) -> AudioVisualNormalizer:
-    video_moments, audio_moments = RunningMoments(), RunningMoments()
-    for batch in DataLoader(dataset, batch_size=batch_size, num_workers=workers):
-        video_moments.add(batch["video"].to(device).float(), (0, 1, 2))
-        audio_moments.add(batch["audio"].to(device).float(), (0, 1))
-    if world > 1:
-        for moments in (video_moments, audio_moments):
-            count = torch.tensor(float(moments.count), dtype=torch.float64, device=device)
-            for tensor in (moments.total, moments.squared, count):
-                dist.all_reduce(tensor)
-            moments.count = int(count.item())
-    return AudioVisualNormalizer(*(tensor.cpu() for tensor in [*video_moments.result(), *audio_moments.result()]))
-
-
-def load_datasets(config: PretrainConfig, rank: int) -> tuple[Dataset, dict[str, Dataset] | None]:
-    data_config = config.data
-    assert data_config.latent_cache is not None
-    cache = Path(data_config.latent_cache)
-    dataset = CachedClipDataset(cache / "train", data_config.clips)
-    if data_config.cue_cache is not None and data_config.cue_period:
-        dataset = InterleavedClipDataset(
-            dataset, CachedClipDataset(Path(data_config.cue_cache)), data_config.cue_period
-        )
-    if rank == 0:
-        print(f"Training on {len(dataset)} cached clips from {cache}", flush=True)
-    if not data_config.validation_clips:
-        return dataset, None
-    return dataset, {
-        directory.name: CachedClipDataset(directory, data_config.validation_clips)
-        for directory in sorted((cache / "validation").iterdir())
-    }
-
-
-def load_normalizer(
-    output: Path,
-    dataset: Dataset,
-    config: PretrainConfig,
-    arguments: TrainingArguments,
-) -> AudioVisualNormalizer:
-    normalizer_path = output / "normalizer.pt"
-    if not normalizer_path.exists() and config.trainer.initialize_from:
-        normalizer_path = Path(config.trainer.initialize_from).parent / "normalizer.pt"
-    if normalizer_path.exists():
-        state = torch.load(normalizer_path, map_location="cpu", weights_only=True)
-        return AudioVisualNormalizer(
-            state["video.mean"],
-            state["video.standard_deviation"],
-            state["audio.mean"],
-            state["audio.standard_deviation"],
-        )
-    rank, world = arguments.process_index, arguments.world_size
-    normalizer = fit_normalizer(
-        Subset(dataset, range(rank, config.trainer.normalizer_clips, world)),
-        config.trainer.batch_size,
-        config.data.workers,
-        arguments.device,
-        world,
-    )
-    if rank == 0:
-        torch.save(normalizer.state_dict(), normalizer_path)
-    return normalizer
-
-
-def warm_up(
-    objective: WorldModelObjective,
-    config: PretrainConfig,
-    encoder_config: FrozenEncoderConfig,
-    arguments: TrainingArguments,
-) -> None:
-    device, batch_size = arguments.device, config.trainer.batch_size
-    time_steps = config.encoder.total_frames // encoder_config.video_frames_per_step
-    patches = encoder_config.video_patches
-    clips = (
-        torch.randn(batch_size, time_steps, patches, encoder_config.video_latent_dimension, device=device),
-        torch.randn(
-            batch_size,
-            time_steps + encoder_config.kept_audio_history_steps,
-            encoder_config.audio_latent_dimension,
-            device=device,
-        ),
-        torch.zeros(batch_size, time_steps, ControlLayout().dimension, device=device),
-        torch.zeros(batch_size, dtype=torch.int64, device=device),
-    )
-    with torch.autocast(device.type, dtype=torch.bfloat16, enabled=arguments.bf16):
-        objective(*clips)["loss"].backward()
-    for parameter in objective.parameters():
-        if parameter.requires_grad and parameter.grad is None:
-            parameter.requires_grad_(False)
-        parameter.grad = None
-    for rows in sorted({batch_size, min(4, batch_size)}) if config.trainer.compile else ():
-        with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=arguments.bf16):
-            objective(*(tensor[:rows] for tensor in clips))
+from configs.schema import PretrainConfig
+from data.clips import build_evaluation_datasets, build_training_dataset
+from models.speakup import SpeakUp
+from models.world_model import Block
+from training.optimization import build_optimizer, build_schedule
+from training.trainer import WorldModelTrainer
+from training.window_buffer import WindowBuffer
 
 
 def main(config: PretrainConfig) -> None:
-    trainer_config, optimizer_config = config.trainer, config.optimizer
-    arguments = training_arguments(trainer_config, config.data, optimizer_config)
-    rank, world = arguments.process_index, arguments.world_size
+    trainer_config, data = config.trainer, config.data
+    windows = (data.segment_frames - config.encoder.total_frames) // data.window_stride + 1
+    per_step = trainer_config.batch_size * windows * int(os.environ.get("WORLD_SIZE", "1"))
+    assert trainer_config.global_batch % per_step == 0, f"global batch {trainer_config.global_batch} vs {per_step}"
     output = Path(trainer_config.output)
-    resume = start_run(config, trainer_config, arguments)
-
-    encoder_config = config.encoder.resolve(bfloat16=trainer_config.precision == "bf16")
-    dataset, validation = load_datasets(config, rank)
-    normalizer = load_normalizer(output, dataset, config, arguments)
-
-    torch.manual_seed(config.data.seed)
-    objective = build_objective(
-        encoder_config, config.encoder.total_frames, config.model, config.objective, normalizer, arguments.device
+    os.environ.setdefault("WANDB_PROJECT", trainer_config.wandb_project)
+    os.environ.setdefault("WANDB_MODE", trainer_config.wandb_mode)
+    os.environ.setdefault("WANDB_DIR", trainer_config.output)
+    os.environ.setdefault("WANDB_RUN_ID", output.name)
+    os.environ.setdefault("WANDB_RESUME", "allow")
+    arguments = TrainingArguments(
+        output_dir=trainer_config.output,
+        run_name=output.name,
+        per_device_train_batch_size=trainer_config.batch_size,
+        per_device_eval_batch_size=trainer_config.batch_size,
+        gradient_accumulation_steps=trainer_config.global_batch // per_step,
+        max_steps=trainer_config.max_steps,
+        max_grad_norm=config.optimizer.gradient_clip,
+        logging_nan_inf_filter=False,
+        bf16=trainer_config.precision == "bf16",
+        use_cpu=trainer_config.device == "cpu",
+        logging_steps=trainer_config.log_every,
+        save_strategy="steps",
+        save_steps=trainer_config.checkpoint_steps,
+        save_total_limit=trainer_config.checkpoint_limit,
+        eval_strategy="steps" if data.validation_clips else "no",
+        eval_steps=trainer_config.eval_steps,
+        report_to=[] if trainer_config.wandb_mode == "disabled" else ["wandb"],
+        dataloader_num_workers=data.workers,
+        dataloader_prefetch_factor=4 if data.workers else None,
+        dataloader_multiprocessing_context="forkserver" if data.workers else None,
+        dataloader_drop_last=True,
+        remove_unused_columns=False,
+        ddp_find_unused_parameters=True,
+        seed=data.seed,
     )
-    if resume is None and trainer_config.initialize_from:
-        objective.load_state_dict(checkpoint_weights(Path(trainer_config.initialize_from), True))
-        print(f"Initialized from {trainer_config.initialize_from}", flush=True)
+    output.mkdir(parents=True, exist_ok=True)
+    if arguments.process_index == 0:
+        (output / "config.json").write_text(config.model_dump_json(indent=2))
+    resume = get_last_checkpoint(str(output))
+    encoder_config = config.encoder.model_copy(update={"bfloat16": arguments.bf16})
+    dataset = build_training_dataset(data, encoder_config)
+    validation = build_evaluation_datasets(data, "validation", encoder_config) if data.validation_clips else None
+
+    torch.manual_seed(data.seed)
+    objective = SpeakUp(encoder_config.model_dump(), config.model.model_dump(), config.objective.model_dump())
+    objective.normalizer.load_state_dict(torch.load(trainer_config.normalizer_from, weights_only=True))
+    objective.to(arguments.device)
     objective.predictor.activation_checkpointing = trainer_config.activation_checkpointing
-    objective.predictor.diffusion_head.activation_checkpointing = trainer_config.activation_checkpointing
-    torch._dynamo.config.recompile_limit = trainer_config.recompile_limit
-    torch._dynamo.config.accumulated_recompile_limit = max(
-        trainer_config.recompile_limit, torch._dynamo.config.accumulated_recompile_limit
-    )
     if trainer_config.compile:
-        for block in objective.predictor.modules():
-            if isinstance(block, AdaptiveAttentionBlock):
+        for block in objective.modules():
+            if isinstance(block, Block):
                 block.compile(dynamic=False)
-    warm_up(objective, config, encoder_config, arguments)
 
-    batch_size = trainer_config.batch_size
-    steps_per_epoch = (len(dataset) // world) // (batch_size * trainer_config.gradient_accumulation)
-    total_steps = max(
-        trainer_config.max_steps or steps_per_epoch * trainer_config.epochs, optimizer_config.warmup_steps + 1
-    )
-    optimizer = build_optimizer(objective, optimizer_config)
-    schedule = build_schedule(optimizer, optimizer_config, total_steps)
-    averaged = (
-        AveragedModel(
-            objective,
-            multi_avg_fn=warmup_ema_update(trainer_config.ema_decay),
-            use_buffers=True,
+    optimizer = build_optimizer(objective, config.optimizer)
+    schedule = build_schedule(optimizer, config.optimizer, trainer_config.max_steps)
+    averaged = None
+    if arguments.process_index == 0:
+        averaged = AveragedModel(
+            objective, multi_avg_fn=get_ema_multi_avg_fn(trainer_config.ema_decay), use_buffers=True
         )
-        if rank == 0
-        else None
-    )
-    if averaged is not None and resume is not None:
-        averaged.load_state_dict(torch.load(Path(resume) / "ema.pt", map_location="cpu", weights_only=False))
-    callbacks = [
-        EmaCallback(averaged, objective),
-    ]
-    if config.objective.slim_lsd.weight > 0:
-        callbacks.append(SlimLsdCallback(objective))
-    if trainer_config.probe.caches:
-        steps = config.encoder.total_frames // encoder_config.video_frames_per_step
-        callbacks.append(ProbeCallback(trainer_config.probe, averaged, steps, output))
+        if resume is not None:
+            averaged.load_state_dict(torch.load(Path(resume) / "ema.pt", map_location="cpu", weights_only=False))
+    if trainer_config.compile_encoders:
+        objective.encoder.encode_video = torch.compile(objective.encoder.encode_video, dynamic=False)
+        objective.encoder.audio_model = torch.compile(objective.encoder.audio_model, dynamic=False)
     trainer = WorldModelTrainer(
         model=objective,
         args=arguments,
         train_dataset=dataset,
         eval_dataset=validation,
         optimizers=(optimizer, schedule),
-        callbacks=callbacks,
-        normalizer=objective.normalizer,
+        window_stride=data.window_stride,
+        buffer=WindowBuffer(data.shuffle_windows, data.seed + arguments.process_index),
+        averaged=averaged,
+        milestone_steps=trainer_config.milestone_steps,
     )
-    if rank == 0:
-        print(
-            f"Global batch {batch_size * world * trainer_config.gradient_accumulation}; "
-            f"{steps_per_epoch} steps per epoch; resume {resume}",
-            flush=True,
-        )
     trainer.train(resume_from_checkpoint=resume)
 
 

@@ -6,4 +6,3 @@ data:
       splits: ${.root}/splits/d2e/{split}.txt
       media: ${.root}/media/{key}.mkv
       audio: ${.audio_root}/{key}.mka
-      actions: ${.root}/media/{key}.mcap

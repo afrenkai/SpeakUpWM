@@ -1,129 +1,69 @@
 import os
 import time
 from pathlib import Path
-import psutil
 import torch
 from torch import Tensor, nn
 from torch.optim.swa_utils import AveragedModel
 from transformers import Trainer, TrainerCallback, TrainerControl, TrainerState, TrainingArguments
-from transformers.trainer_utils import get_last_checkpoint
-from configs.config_types import FrozenModel
-from data.data_types import DatasetConfig
-from models.normalization import AudioVisualNormalizer
-from training.objective import WorldModelObjective
-from training.training_types import OptimizerConfig, TrainerConfig
+from training.window_buffer import WindowBuffer
 
 
-def training_arguments(
-    trainer_config: TrainerConfig, data_config: DatasetConfig, optimizer_config: OptimizerConfig
-) -> TrainingArguments:
-    assert trainer_config.device == "cpu" or torch.cuda.is_available(), "device: cuda but no GPU visible"
-    output = Path(trainer_config.output)
-    return TrainingArguments(
-        output_dir=str(output),
-        run_name=output.name,
-        per_device_train_batch_size=trainer_config.batch_size,
-        gradient_accumulation_steps=trainer_config.gradient_accumulation,
-        num_train_epochs=trainer_config.epochs,
-        max_steps=trainer_config.max_steps or -1,
-        max_grad_norm=optimizer_config.gradient_clip,
-        bf16=trainer_config.precision == "bf16",
-        use_cpu=trainer_config.device == "cpu",
-        logging_steps=trainer_config.log_every,
-        save_strategy="steps",
-        eval_strategy="steps" if data_config.validation_clips else "no",
-        eval_steps=trainer_config.eval_steps,
-        per_device_eval_batch_size=trainer_config.batch_size,
-        save_steps=trainer_config.checkpoint_steps,
-        save_total_limit=trainer_config.checkpoint_limit,
-        report_to=[] if trainer_config.wandb_mode == "disabled" else ["wandb"],
-        dataloader_num_workers=data_config.workers,
-        dataloader_prefetch_factor=4 if data_config.workers else None,
-        dataloader_multiprocessing_context="forkserver" if data_config.workers else None,
-        dataloader_drop_last=True,
-        remove_unused_columns=False,
-        train_sampling_strategy="sequential",
-        ddp_find_unused_parameters=False,
-        seed=data_config.seed,
-    )
+class TrainingCallback(TrainerCallback):
+    def __init__(
+        self, model: nn.Module, averaged: AveragedModel | None, milestone_steps: int, device: torch.device
+    ) -> None:
+        self.model, self.averaged, self.milestone_steps = model, averaged, milestone_steps
+        self.skipped = torch.zeros((), dtype=torch.int64, device=device)
+
+    def on_pre_optimizer_step(
+        self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **settings: object
+    ) -> None:
+        gradients = [parameter.grad for parameter in self.model.parameters() if parameter.grad is not None]
+        finite = torch.isfinite(torch.stack(torch._foreach_norm(gradients)).float().sum())
+        for gradient in gradients:
+            gradient.masked_fill_(~finite, 0.0)
+        self.skipped += (~finite).long()
+
+    def on_step_end(
+        self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **settings: object
+    ) -> None:
+        if self.averaged is not None:
+            self.averaged.update_parameters(self.model)
+
+    def on_save(
+        self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **settings: object
+    ) -> None:
+        if self.averaged is None:
+            return
+        checkpoint = Path(args.output_dir) / f"checkpoint-{state.global_step}"
+        torch.save(self.averaged.state_dict(), checkpoint / "ema.pt")
+        if state.global_step % self.milestone_steps:
+            return
+        milestone = Path(args.output_dir) / "milestones" / f"step-{state.global_step}"
+        milestone.mkdir(parents=True, exist_ok=True)
+        for name in ("model.safetensors", "ema.pt"):
+            (milestone / name).unlink(missing_ok=True)
+            os.link(checkpoint / name, milestone / name)
 
 
-def start_run(config: FrozenModel, trainer_config: TrainerConfig, arguments: TrainingArguments) -> str | None:
-    os.environ.setdefault("WANDB_PROJECT", trainer_config.wandb_project)
-    os.environ.setdefault("WANDB_MODE", trainer_config.wandb_mode)
-    os.environ.setdefault("WANDB_DIR", trainer_config.output)
-    os.environ.setdefault("WANDB_RUN_ID", Path(trainer_config.output).name)
-    os.environ.setdefault("WANDB_RESUME", "allow")
-    output = Path(trainer_config.output)
-    output.mkdir(parents=True, exist_ok=True)
-    if arguments.process_index == 0:
-        (output / "config.json").write_text(config.model_dump_json(indent=2))
-    return get_last_checkpoint(str(output))
-
-
-class RunningLossTrainer(Trainer):
-    def __init__(self, *arguments: object, **settings: object) -> None:
-        super().__init__(*arguments, **settings)
-        self.running: dict[str, list[float]] = {}
-        self.evaluation_running: dict[str, list[float]] = {}
-        self.last_log = (time.perf_counter(), 0)
-
-    def compute_loss(
-        self,
-        model: nn.Module,
-        inputs: dict[str, Tensor],
-        return_outputs: bool = False,
-        num_items_in_batch: Tensor | int | None = None,
-    ) -> Tensor:
-        outputs = model(**inputs)
-        self.record(outputs, model.training)
-        return outputs["loss"]
-
-    def record(self, outputs: dict[str, Tensor], training: bool) -> None:
-        running = self.running if training else self.evaluation_running
-        for name, value in outputs.items():
-            if name.endswith("_loss"):
-                running.setdefault(name, []).append(value.detach().mean().item())
-
-    def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
-        if "loss" in logs:
-            logs.update({name: sum(values) / len(values) for name, values in self.running.items() if values})
-            self.running = {}
-            now, step = time.perf_counter(), self.state.global_step
-            clips = (step - self.last_log[1]) * self.args.train_batch_size * self.args.gradient_accumulation_steps
-            logs["clips_per_second"] = clips * self.args.world_size / max(now - self.last_log[0], 1e-6)
-            self.last_log = (now, step)
-            if torch.cuda.is_available():
-                logs["peak_memory_gb"] = torch.cuda.max_memory_allocated() / 1e9
-            process = psutil.Process()
-            workers = process.children(recursive=True)
-            logs["host_memory_gb"] = process.memory_info().rss / 1e9
-            logs["worker_memory_gb"] = sum(worker.memory_info().rss for worker in workers) / 1e9
-        prefix = next(
-            (name.removesuffix("_loss") for name in logs if name.startswith("eval") and name.endswith("_loss")), None
-        )
-        if prefix is not None:
-            logs.update(
-                {
-                    f"{prefix}_{name}": sum(values) / len(values)
-                    for name, values in self.evaluation_running.items()
-                    if values
-                }
-            )
-            self.evaluation_running = {}
-        super().log(logs, start_time)
-
-
-class WorldModelTrainer(RunningLossTrainer):
+class WorldModelTrainer(Trainer):
     def __init__(
         self,
         *arguments: object,
-        normalizer: AudioVisualNormalizer,
+        window_stride: int,
+        buffer: WindowBuffer,
+        averaged: AveragedModel | None,
+        milestone_steps: int,
         **settings: object,
     ) -> None:
         super().__init__(*arguments, **settings)
-        self.normalizer = normalizer
+        self.encoder, self.buffer = self.model.encoder, buffer
+        self.window_frames, self.window_stride = self.encoder.config.total_frames, window_stride
+        self.running: dict[bool, dict[str, list[Tensor]]] = {True: {}, False: {}}
+        self.last_log = (time.perf_counter(), 0)
         self.evaluation_batches = 0
+        self.callback = TrainingCallback(self.model, averaged, milestone_steps, self.args.device)
+        self.add_callback(self.callback)
 
     def compute_loss(
         self,
@@ -133,11 +73,50 @@ class WorldModelTrainer(RunningLossTrainer):
         num_items_in_batch: Tensor | int | None = None,
     ) -> Tensor:
         with torch.no_grad(), torch.autocast(self.args.device.type, dtype=torch.bfloat16, enabled=self.args.bf16):
-            video = self.normalizer.normalize_video(inputs["video"].float())
-            audio = self.normalizer.normalize_audio(inputs["audio"].float())
-        outputs = model(video, audio, inputs["actions"], inputs["action_present"])
-        self.record(outputs, model.training)
+            frames, step = self.window_frames, self.encoder.config.sample_rate // self.encoder.config.video_rate
+            offsets = range(0, inputs["frames"].shape[1] - frames + 1, self.window_stride)
+            video = self.encoder.encode_video(inputs["frames"])
+            waveform = inputs["waveform"]
+            windows = {
+                "video": torch.cat([video[:, offset : offset + frames] for offset in offsets]).to(torch.bfloat16),
+                "audio": self.encoder.encode_audio(
+                    torch.cat([waveform[..., offset * step : (offset + frames) * step] for offset in offsets])
+                ).to(torch.bfloat16),
+            }
+            if "windows" in inputs:
+                valid = torch.cat([inputs["windows"] > position for position in range(len(offsets))])
+                windows = {name: tensor[valid] for name, tensor in windows.items()}
+            inputs = windows
+            if model.training:
+                inputs = self.buffer.exchange(inputs, len(offsets) * video.shape[0])
+            video, audio = self.model.normalize(inputs["video"], inputs["audio"])
+        outputs = model(video, audio)
+        running = self.running[model.training]
+        for name, value in outputs.items():
+            if name != "loss":
+                running.setdefault(name, []).append(value.detach().float())
         return outputs["loss"]
+
+    def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
+        if "loss" in logs:
+            parameters = [parameter.detach() for parameter in self.model.parameters()]
+            assert torch.isfinite(torch.stack(torch._foreach_norm(parameters)).sum()), "non-finite parameters"
+            now, step = time.perf_counter(), self.state.global_step
+            clips = (step - self.last_log[1]) * self.args.train_batch_size * self.args.gradient_accumulation_steps
+            logs |= {name: torch.stack(items).mean().item() for name, items in self.running[True].items()} | {
+                "nonfinite_steps": int(self.callback.skipped.item()),
+                "clips_per_second": clips * self.args.world_size / max(now - self.last_log[0], 1e-6),
+                "peak_memory_gb": torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0,
+            }
+            self.last_log = (now, step)
+            self.running[True] = {}
+        prefix = next(
+            (name.removesuffix("loss") for name in logs if name.startswith("eval") and name.endswith("_loss")), None
+        )
+        if prefix is not None:
+            logs |= {f"{prefix}{name}": torch.stack(items).mean().item() for name, items in self.running[False].items()}
+            self.running[False] = {}
+        super().log(logs, start_time)
 
     def evaluate(self, *arguments: object, **settings: object) -> dict[str, float]:
         self.evaluation_batches = 0
@@ -157,34 +136,3 @@ class WorldModelTrainer(RunningLossTrainer):
             self.evaluation_batches += 1
             loss = self.compute_loss(model, inputs)
         return loss.detach(), None, None
-
-
-class EmaCallback(TrainerCallback):
-    def __init__(self, averaged: AveragedModel | None, objective: nn.Module) -> None:
-        self.averaged = averaged
-        self.objective = objective
-
-    def on_step_end(
-        self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **settings: object
-    ) -> None:
-        if self.averaged is not None:
-            self.averaged.update_parameters(self.objective)
-
-    def on_save(
-        self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **settings: object
-    ) -> None:
-        if self.averaged is not None:
-            torch.save(self.averaged.state_dict(), Path(args.output_dir) / f"checkpoint-{state.global_step}" / "ema.pt")
-
-
-class SlimLsdCallback(TrainerCallback):
-    def __init__(self, objective: WorldModelObjective) -> None:
-        self.objective = objective
-
-    def on_step_begin(
-        self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **settings: object
-    ) -> None:
-        config = self.objective.slim_lsd
-        progress = min(1.0, max(0.0, (state.global_step - config.start + 1) / max(1, config.ramp_steps)))
-        self.objective.slim_lsd_weight = config.weight if progress > 0 else 0.0
-        self.objective.diagonal_fraction = 1.0 - (1.0 - config.diagonal_fraction) * progress
