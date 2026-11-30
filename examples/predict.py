@@ -1,53 +1,88 @@
 import argparse
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import torch
+from safetensors.torch import save_file
 from transformers import AutoModel
-from utils.example_read import read_clip 
+from utils.example_read import read_clip
 
 
-def main(path: Path, start: float, sampling_steps: int, n_futures: int) -> None:
+def main(
+    path: Path,
+    start: float,
+    sampling_steps: int,
+    n_futures: int,
+    *,
+    output: Path | None = None,
+    seed: int = 0,
+    model_source: str = "afrenkai/speakup",
+) -> None:
+    """Predict latent futures and score them against the recorded future.
+
+    Read the clip from start seconds. When output is set, save the normalized
+    context, recorded future, and predicted futures in one safetensors file.
     """
-    little sample driver main for testing prediction. will likely serve as basis for HF
-
-    loads the model
-    @param path: ugly but path to pass to the read_clip helper fn as to where to read from
-    @param start: where in the clip to start from (frames-wise)
-    @param sampling_steps: how many sde/ode solver steps to use in pred
-    @param n_futures: how many stochastic latent futures to predict at the same time. Default 1
-
-    Returns: 
-        None (just some logs printed to stdout)
-    """
+    if min(sampling_steps, n_futures) < 1:
+        raise ValueError("Steps and futures must each be at least one.")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    model = AutoModel.from_pretrained("afrenkai/speakup", trust_remote_code=True).to(device).eval()
+    model = AutoModel.from_pretrained(model_source, trust_remote_code=True).to(device).eval()
     config = model.encoder_config
 
     frames, waveform = read_clip(path, start, config)
     video, audio = model.encode(frames.to(device), waveform.to(device))
 
-    past = config.context_frames
-    past_video, future_video = video[:, :past], video[:, past:]
-    past_audio, future_audio = audio[:, :past], audio[:, past:]
+    context_steps = config.context_frames
+    context_video, recorded_video = video[:, :context_steps], video[:, context_steps:]
+    context_audio, recorded_audio = audio[:, :context_steps], audio[:, context_steps:]
 
-    predicted_video, predicted_audio = model.generate(past_video, past_audio, steps=sampling_steps)
-    predicted_video, predicted_audio = predicted_video[:, 0], predicted_audio[:, 0]
+    predicted_video, predicted_audio = model.generate(
+        context_video, context_audio, futures=n_futures, steps=sampling_steps, seed=seed
+    )
 
-    last_video, last_audio = past_video[:, -1:], past_audio[:, -1:]
+    if output is not None:
+        latents = {
+            "context_video": context_video,
+            "context_audio": context_audio,
+            "recorded_video": recorded_video,
+            "recorded_audio": recorded_audio,
+            "predicted_video": predicted_video,
+            "predicted_audio": predicted_audio,
+        }
+        metadata = {
+            "model": model_source,
+            "clip_start_seconds": str(start),
+            "video_rate": str(config.video_rate),
+            "sampling_steps": str(sampling_steps),
+            "seed": str(seed),
+        }
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=output.parent) as directory:
+            staged = Path(directory) / output.name
+            save_file({name: tensor.detach().cpu().contiguous() for name, tensor in latents.items()}, staged, metadata)
+            staged.replace(output)
+        print(f"saved latents to {output}")
 
-    print(f"seen {past / config.video_rate:.1f} s, predicted {future_video.shape[1] / config.video_rate:.1f} s")
+    last_video, last_audio = context_video[:, -1:], context_audio[:, -1:]
+    print(
+        f"seen {context_steps / config.video_rate:.1f} s, predicted {predicted_video.shape[2] / config.video_rate:.1f} s"
+    )
     print(f"predicted video latents {tuple(predicted_video.shape)}")
     print(f"predicted audio latents {tuple(predicted_audio.shape)}")
-    print(f"video error, model:           {(predicted_video - future_video).abs().mean():.4f}")
-    print(f"video error, copy last frame: {(last_video - future_video).abs().mean():.4f}")
-    print(f"audio error, model:           {(predicted_audio - future_audio).abs().mean():.4f}")
-    print(f"audio error, copy last frame: {(last_audio - future_audio).abs().mean():.4f}")
+    print(f"video error, model:           {(predicted_video - recorded_video[:, None]).abs().mean():.4f}")
+    print(f"video error, copy last frame: {(last_video - recorded_video).abs().mean():.4f}")
+    print(f"audio error, model:           {(predicted_audio - recorded_audio[:, None]).abs().mean():.4f}")
+    print(f"audio error, copy last frame: {(last_audio - recorded_audio).abs().mean():.4f}")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("video", type=Path)
-    parser.add_argument("--start", type=float, default=0.0)
-    parser.add_argument("--steps", type=int, default=8)
+    parser = argparse.ArgumentParser(description="Predict audio-visual latent futures from a video file.")
+    parser.add_argument("video", type=Path, help="Video file with an audio track")
+    parser.add_argument("--start", type=float, default=0.0, help="Clip start in seconds")
+    parser.add_argument("--steps", type=int, default=8, help="Euler steps per future")
+    parser.add_argument("--futures", type=int, default=1, help="Number of futures to sample")
+    parser.add_argument("--output", type=Path, help="Save the normalized latents to a safetensors file")
+    parser.add_argument("--seed", type=int, default=0, help="Seed for the initial noise")
+    parser.add_argument("--model", default="afrenkai/speakup", help="Hugging Face repository or local model directory")
     args = parser.parse_args()
-    main(args.video, args.start, args.steps)
+    main(args.video, args.start, args.steps, args.futures, output=args.output, seed=args.seed, model_source=args.model)

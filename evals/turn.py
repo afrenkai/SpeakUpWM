@@ -20,6 +20,11 @@ from utils.hub import SpeakUpModel
 
 
 def pair_features(start_frame: Tensor, end_frame: Tensor, max_shift: int) -> dict[str, Tensor]:
+    """Describe a pair of video frames for a horizontal turn probe.
+
+    Pass tensors with shape (clip, patch, feature) and a square patch grid.
+    Use a maximum shift smaller than the number of grid columns.
+    """
     grid = math.isqrt(start_frame.shape[1])
     start, end = (
         torch.nn.functional.normalize(
@@ -27,6 +32,7 @@ def pair_features(start_frame: Tensor, end_frame: Tensor, max_shift: int) -> dic
         )
         for frame in (start_frame, end_frame)
     )
+    # Compare only columns that overlap after the shift. Each column vector has unit norm when nonzero.
     correlations = [
         (start[:, max(0, shift) : grid + min(0, shift)] * end[:, max(0, -shift) : grid + min(0, -shift)])
         .sum(-1)
@@ -50,6 +56,11 @@ def clip_scores(
     probes: dict[str, Pipeline],
     settings: TurnConfig,
 ) -> dict[str, np.ndarray]:
+    """Score recorded and sampled futures with each fitted turn probe.
+
+    Return one score per clip and average the probe scores across sampled futures.
+    Reuse the initial noise for each clip across audio variants.
+    """
     device, context = model.audio_mask.device, model.context_steps
     normalizer = model.normalizer.video
     rows: dict[str, list[float]] = {}
@@ -58,6 +69,7 @@ def clip_scores(
         video, audio = model.normalize(clip["video"][None].to(device), clip["audio"][None].to(device))
         match variant:
             case "muted":
+                # Zero the normalized context audio.
                 audio[:, :context] = 0.0
             case "swapped":
                 audio[:, :context] = model.normalize(video, swapped[index]["audio"][None].to(device))[1][:, :context]
@@ -110,6 +122,7 @@ def main(
     for horizon in settings.horizons:
         degrees = features[f"h{horizon}/degrees"]
         kept = np.abs(degrees) >= settings.minimum_degrees
+        # Convert the weight decay for a mean loss to the inverse penalty used by the probe.
         regularization = 1.0 / (2 * settings.probe_weight_decay * kept.sum())
         for kind in settings.kinds:
             probe = make_pipeline(

@@ -16,8 +16,13 @@ from training.window_buffer import WindowBuffer
 
 
 def main(config: PretrainConfig) -> None:
+    """Train with frozen encoders and statistics from the configured normalizer.
+
+    Resume from the last checkpoint in the output directory when one exists.
+    """
     trainer_config, data = config.trainer, config.data
     windows = (data.segment_frames - config.encoder.total_frames) // data.window_stride + 1
+    # Count predictor windows across distributed processes before setting gradient accumulation.
     per_step = trainer_config.batch_size * windows * int(os.environ.get("WORLD_SIZE", "1"))
     assert trainer_config.global_batch % per_step == 0, f"global batch {trainer_config.global_batch} vs {per_step}"
     output = Path(trainer_config.output)
@@ -73,6 +78,7 @@ def main(config: PretrainConfig) -> None:
     optimizer = build_optimizer(objective, config.optimizer)
     schedule = build_schedule(optimizer, config.optimizer, trainer_config.max_steps)
     averaged = None
+    # Only the main process keeps and saves the exponential moving average.
     if arguments.process_index == 0:
         averaged = AveragedModel(
             objective, multi_avg_fn=get_ema_multi_avg_fn(trainer_config.ema_decay), use_buffers=True

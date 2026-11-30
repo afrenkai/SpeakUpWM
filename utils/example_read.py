@@ -6,6 +6,11 @@ from configs.schema import EncoderConfig
 
 
 def read_clip(path: Path, start: float, config: EncoderConfig) -> tuple[torch.Tensor, torch.Tensor]:
+    """Decode a full model window from a video file with an audio track.
+
+    Start is the clip offset in seconds. Return frames and waveform with a
+    batch axis. Pad stereo with two silent channels for up and front.
+    """
     frame_count = config.total_frames
     seconds = frame_count / config.video_rate
 

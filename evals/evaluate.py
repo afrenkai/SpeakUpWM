@@ -10,6 +10,11 @@ from utils.hub import SpeakUpModel
 
 @torch.no_grad()
 def main(repository: str, caches: list[Path], output: Path, clips: int, futures: int, steps: int) -> None:
+    """Score generated futures and the last-context-step baseline for each cache.
+
+    Evaluate video and the two semantic audio channels in normalized space.
+    Write flow loss, CRPS, baseline error, and their CRPS-to-baseline ratio.
+    """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = SpeakUpModel.from_pretrained(repository).speakup.to(device)
     context = model.context_steps
@@ -31,6 +36,7 @@ def main(repository: str, caches: list[Path], output: Path, clips: int, futures:
             ):
                 truth, persistence = full[:, context:], full[:, context - 1 : context].expand_as(full[:, context:])
                 skill = (predicted - truth[:, None]).abs().mean(dim=1)
+                # Sorted ranks give the CRPS pairwise spread term without comparing every pair.
                 ranks = torch.arange(1, futures + 1, device=device, dtype=predicted.dtype)
                 weights = (2 * ranks - futures - 1).view(1, futures, *([1] * (predicted.dim() - 2)))
                 spread = (weights * predicted.sort(dim=1).values).sum(dim=1) / futures**2

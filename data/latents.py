@@ -11,6 +11,12 @@ from models.encoders import JointEncoder
 
 
 class LatentCacheDataset(Dataset):
+    """Read cached video, audio, and action tensors by clip index.
+
+    Each shard filename contains the first clip index in that shard.
+    Open a shard only when a clip in that shard is requested.
+    """
+
     def __init__(self, directory: Path, clips: int | None = None) -> None:
         self.shards = sorted(directory.glob("shard_*.safetensors"))
         assert self.shards, f"no latent shards in {directory}"
@@ -33,6 +39,8 @@ class LatentCacheDataset(Dataset):
 
 
 class EventWindowDataset(Dataset):
+    """Encode fixed event windows, with an optional left and right audio swap."""
+
     def __init__(self, clips: ClipDataset, starts: list[float], encoder: JointEncoder, swap_channels: bool) -> None:
         self.clips, self.starts, self.encoder, self.swap_channels = clips, starts, encoder, swap_channels
 
@@ -55,6 +63,13 @@ class EventWindowDataset(Dataset):
 def open_event_source(
     source: Path, data: DatasetConfig, encoder: JointEncoder
 ) -> tuple[str, Dataset, Dataset | None, pandas.DataFrame]:
+    """Open event windows and their row-aligned metadata for the turn probe.
+
+    A cache directory needs a windows.parquet file. A sibling directory
+    with the _swapped suffix can supply swapped audio latents.
+    Use file.parquet:label or file.parquet:label.cue to decode OpenCS2 windows.
+    Remove unreadable windows from the dataset and its metadata.
+    """
     if ".parquet:" not in source.name:
         swapped = source.parent / f"{source.name}_swapped"
         cached = LatentCacheDataset(swapped) if swapped.exists() else None

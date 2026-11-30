@@ -9,6 +9,8 @@ from training.window_buffer import WindowBuffer
 
 
 class TrainingCallback(TrainerCallback):
+    """Zero nonfinite gradients and maintain the exponential moving average."""
+
     def __init__(
         self, model: nn.Module, averaged: AveragedModel | None, milestone_steps: int, device: torch.device
     ) -> None:
@@ -41,12 +43,15 @@ class TrainingCallback(TrainerCallback):
             return
         milestone = Path(args.output_dir) / "milestones" / f"step-{state.global_step}"
         milestone.mkdir(parents=True, exist_ok=True)
+        # Hard links retain milestone weights after checkpoint rotation without copying them.
         for name in ("model.safetensors", "ema.pt"):
             (milestone / name).unlink(missing_ok=True)
             os.link(checkpoint / name, milestone / name)
 
 
 class WorldModelTrainer(Trainer):
+    """Encode clips and segments before training on their latent windows."""
+
     def __init__(
         self,
         *arguments: object,
@@ -72,11 +77,17 @@ class WorldModelTrainer(Trainer):
         return_outputs: bool = False,
         num_items_in_batch: Tensor | int | None = None,
     ) -> Tensor:
+        """Compute flow loss from decoded frames and waveforms.
+
+        Exclude padded windows when the batch provides valid window counts.
+        Shuffle the encoded windows across batches during training.
+        """
         with torch.no_grad(), torch.autocast(self.args.device.type, dtype=torch.bfloat16, enabled=self.args.bf16):
             frames, step = self.window_frames, self.encoder.config.sample_rate // self.encoder.config.video_rate
             offsets = range(0, inputs["frames"].shape[1] - frames + 1, self.window_stride)
             video = self.encoder.encode_video(inputs["frames"])
             waveform = inputs["waveform"]
+            # Reuse frame features across windows. Audio needs each window's own context boundary.
             windows = {
                 "video": torch.cat([video[:, offset : offset + frames] for offset in offsets]).to(torch.bfloat16),
                 "audio": self.encoder.encode_audio(
@@ -131,6 +142,7 @@ class WorldModelTrainer(Trainer):
     ) -> tuple[Tensor, None, None]:
         inputs = {name: tensor.to(self.args.device) for name, tensor in inputs.items()}
         devices = [self.args.device.index or 0] if self.args.device.type == "cuda" else []
+        # Use repeatable flow noise for evaluation without advancing the training random state.
         with torch.no_grad(), torch.random.fork_rng(devices=devices):
             torch.manual_seed(self.evaluation_batches)
             self.evaluation_batches += 1

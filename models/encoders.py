@@ -10,11 +10,13 @@ from configs.schema import EncoderConfig
 
 
 class JointEncoder(nn.Module):
+    """Encode synchronized clips with frozen video and audio models.
+
+    Return one video patch grid and one packed audio vector per video step.
+    SpeakUp normalizes these features and pools the audio phases.
     """
 
-    """
     def __init__(self, config: EncoderConfig) -> None:
-        
         super().__init__()
         self.config = config
         self.backbone = timm.create_model(
@@ -50,13 +52,11 @@ class JointEncoder(nn.Module):
 
     @torch.no_grad()
     def encode_video(self, frames: Tensor) -> Tensor:
-        """
-        norm imgs, squash bt into 1 dim
-        then pass into Dino
-        @param frames: FloatTensor for all read video frames
+        """Average DINOv3 patch features across the configured layers.
 
-        Returns:
-            DinoV3 encoded tensor of shape Batch x Time x Patch x Feature
+        Pass RGB values in the range 0 to 255 with shape
+        (batch, time, channel, height, width). The result has shape
+        (batch, time, patch, feature).
         """
         images = rearrange(frames.float() / 255, "batch time channel height width -> (batch time) channel height width")
         with torch.autocast(frames.device.type, dtype=torch.bfloat16, enabled=self.config.bfloat16):
@@ -72,14 +72,23 @@ class JointEncoder(nn.Module):
 
     @torch.no_grad()
     def encode_audio(self, waveform: Tensor) -> Tensor:
+        """Encode left, right, and spatial audio at the video frame rate.
+
+        Pass audio at the configured sample rate with shape (batch, 4, sample).
+        The waveform channels are left, right, up, and front, in that order.
+        For stereo, use zeros for up and front.
+        Include the full context and at least one future step.
+        The result has shape (batch, time, channel * phase * feature).
+        """
         config = self.config
         tokens = config.audio_tokens_per_step
-        # sr / fps = how many samples
         step_samples = config.sample_rate // config.video_rate
         context_end = config.context_frames * step_samples
         steps = waveform.shape[-1] // step_samples - config.context_frames
         with torch.autocast(waveform.device.type, dtype=torch.bfloat16, enabled=config.bfloat16):
             parts = []
+            # Encode the semantic context separately so its features cannot use future audio.
+            # Encode the full clip for the target features so they can use context audio.
             for end, kept in ((context_end, config.context_frames), (context_end + steps * step_samples, steps)):
                 stereo = waveform[:, :2, :end].float().contiguous()
                 with torch.autocast(waveform.device.type, enabled=False):
@@ -91,7 +100,6 @@ class JointEncoder(nn.Module):
                     features, "mono native feature -> mono feature (native repeat)", repeat=config.audio_frame_repeat
                 )
                 parts.append(features.float()[..., -kept * tokens :])
-            # expand along ch=2
             channels = rearrange(
                 torch.cat(parts, dim=-1),
                 "(batch channel) feature time -> batch channel feature time",
@@ -111,15 +119,15 @@ class JointEncoder(nn.Module):
                     batch=waveform.shape[0],
                 )
 
-                # cross corr = conj mul between batch&channel
-                # batch is just shape of waveform
+                # Normalize the cross-spectrum before the inverse FFT to estimate delay from phase.
                 cross = spectrum[:, 1] * spectrum[:, 0].conj()
-                # can do irfft
                 correlation = torch.fft.irfft(cross / cross.abs().clamp_min(1e-8), n=self.frame_samples, dim=-1)
                 lag = self.lag_limit
+                # Negative lags occupy the end of the circular correlation.
                 delays = torch.cat((correlation[..., -lag:], correlation[..., : lag + 1]), dim=-1)
                 band_energy = spectrum.abs().square() @ self.mel_filters
                 level = 10 * torch.log10((band_energy[:, 1] + 1e-8) / (band_energy[:, 0] + 1e-8))
+                # Recover the omnidirectional signal and the front, left, and up axes.
                 omni = (spectrum[:, 0] + spectrum[:, 1]) / 2
                 axes = torch.stack((spectrum[:, 3], (spectrum[:, 0] - spectrum[:, 1]) / 2, spectrum[:, 2]), dim=1)
                 intensity = (omni.conj()[:, None] * axes).real @ self.mel_filters
@@ -129,6 +137,7 @@ class JointEncoder(nn.Module):
                     intensity / magnitude[:, None].clamp_min(1e-8),
                     "b component time band -> b time (component band)",
                 )
+                # A smaller ratio of directional intensity to total energy gives higher diffuseness.
                 diffuseness = (1 - magnitude / energy.clamp_min(1e-8)).clamp(0.0, 1.0)
                 present = (spectrum[:, 3].abs().square().sum(dim=(1, 2)) > 0).float()
                 elevation = (spectrum[:, 2].abs().square().sum(dim=(1, 2)) > 0).float()

@@ -10,6 +10,10 @@ from utils.hub import SpeakUpModel
 
 
 def export(model: SpeakUpModel, folder: Path) -> None:
+    """Replace the output folder with a standalone Transformers export.
+
+    Run from the project root so the export can locate local Python modules.
+    """
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir(parents=True)
     model.config.save_pretrained(folder)
@@ -28,6 +32,7 @@ def export(model: SpeakUpModel, folder: Path) -> None:
                 and Path(*node.module.split(".")).with_suffix(".py").is_file()
             )
     for module, source in sources.items():
+        # The Hub loads the bundled modules from a flat package under a dynamic namespace.
         for imported in sources:
             source = re.sub(
                 rf"^from {re.escape(imported)} import",

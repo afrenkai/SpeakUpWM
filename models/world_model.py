@@ -16,6 +16,7 @@ from utils.determine_attn_backend import figure_out_backend
 
 
 def modulation(dimension: int, outputs: int) -> nn.Sequential:
+    """Create a projection that starts with zero shifts, scales, and gates."""
     layer = nn.Linear(dimension, outputs)
     nn.init.zeros_(layer.weight)
     nn.init.zeros_(layer.bias)
@@ -23,6 +24,8 @@ def modulation(dimension: int, outputs: int) -> nn.Sequential:
 
 
 class Attention(nn.Module):
+    """Attend across both modalities with separate audio and video projections."""
+
     def __init__(self, dimension: int, heads: int, patches: int, backend: str) -> None:
         super().__init__()
         head_dimension = dimension // heads
@@ -86,9 +89,12 @@ class Attention(nn.Module):
 
 
 class Block(nn.Module):
+    """Apply conditioned self-attention, cross-attention, and feed-forward updates."""
+
     def __init__(self, dimension: int, heads: int, mlp_ratio: float, patches: int, backend: str) -> None:
         super().__init__()
         self.patches = patches
+        # SwiGLU uses three projections. Reduce their common hidden width to preserve the approximate parameter count.
         feed_forward_hidden = int(2 * dimension * mlp_ratio / 3)
         self.self_attention = Attention(dimension, heads, patches, backend)
         self.cross_attention = Attention(dimension, heads, patches, backend)
@@ -123,6 +129,7 @@ class Block(nn.Module):
             feed_scale,
             feed_gate,
         ) = self.modality(condition, self.modulation, "modulation").chunk(9, dim=-1)
+        # Zero-initialized gates let the block start as an identity map.
         attended = self.self_norm(grid) * (1 + self_scale) + self_shift
         grid = grid + self_gate * self.self_attention(attended, attended, mask)
         crossed = self.cross_norm(grid) * (1 + cross_scale) + cross_shift
@@ -134,6 +141,8 @@ class Block(nn.Module):
 
 
 class Tokens(nn.Module):
+    """Pack each time step as a video patch grid followed by audio channel tokens."""
+
     def __init__(
         self, video_dimension: int, audio_dimension: int, hidden: int, grid: tuple[int, int], channels: int
     ) -> None:
@@ -183,6 +192,8 @@ class OutputProjection(nn.Module):
 
 
 class FlowPredictor(nn.Module):
+    """Predict joint flow velocities with a backbone and a conditioned diffusion head."""
+
     def __init__(self, video_dimension: int, audio_dimension: int, channels: int, config: WorldModelConfig) -> None:
         super().__init__()
         hidden, grid = config.backbone.hidden_dimension, config.spatial_grid
@@ -227,9 +238,15 @@ class FlowPredictor(nn.Module):
         context_audio: Tensor,
         context_noise: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
+        """Return video and audio velocities in the shapes of the noisy inputs.
+
+        Start time is one flow time per clip. Zero means pure noise and one
+        means clean. Context noise is the optional corruption level per clip.
+        """
         steps, patches = noisy_video.shape[1], noisy_video.shape[2]
         tokens = patches + noisy_audio.shape[-1] // self.backbone_target_tokens.audio_projection.in_features
         device = noisy_video.device
+        # Permit attention among all tokens in the same frame and to all earlier frames.
         frames = repeat(torch.arange(steps, device=device), "time -> (time token)", token=tokens)
         if self.backend == "sdpa":
             mask = frames[:, None] >= frames[None, :]
@@ -249,6 +266,7 @@ class FlowPredictor(nn.Module):
             + self.context_noise_embedding(self.noise_time_projection(level))
         )
         action = self.backbone_action_projection(self.null_action)
+        # Number the context frames up to minus one. The first target frame starts at zero.
         grid = self.backbone_target_tokens(noisy_video, noisy_audio, 0, action)
         context = self.backbone_context_tokens(context_video, context_audio, -context_video.shape[1], action)
         checkpointed = self.activation_checkpointing and torch.is_grad_enabled()
@@ -257,6 +275,7 @@ class FlowPredictor(nn.Module):
             arguments = (grid, context, backbone_condition, mask)
             grid = checkpoint(block, *arguments, use_reentrant=False) if checkpointed else block(*arguments)
         head = self.diffusion_head
+        # The head embeds the noisy latents again and receives backbone features through its modulation.
         head_condition = head.condition_projection(functional.silu(grid + backbone_condition))
         grid = head.target_tokens(noisy_video, noisy_audio, 0, head.action_projection(self.null_action))
         context = head.context_tokens(context_video, context_audio, -context_video.shape[1])
@@ -266,6 +285,7 @@ class FlowPredictor(nn.Module):
         video = head.video_output(grid[:, :, :patches], head_condition[:, :, :patches])
         audio = head.audio_output(grid[:, :, patches:], head_condition[:, :, patches:])
         audio = rearrange(audio, "batch time token feature -> batch time (token feature)")
+        # Convert the clean estimate to velocity. Bound the denominator near the clean endpoint.
         remaining = (1.0 - start_time).clamp_min(0.05)
         return (
             (video - noisy_video) / rearrange(remaining, "batch -> batch 1 1 1"),

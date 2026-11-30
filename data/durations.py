@@ -9,6 +9,11 @@ from data.clips import ClipDataset, key_examples
 
 
 def main(config_path: Path, output: Path, split: str, workers: int) -> None:
+    """Write one recording duration table per source with the requested split.
+
+    Use indexed durations for sharded media. For other media, measure the
+    shared audio and video time range and record -1 for unreadable streams.
+    """
     config = PretrainConfig.model_validate(load_run_settings(config_path, []))
     output.mkdir(parents=True, exist_ok=True)
     for name, source in config.data.sources.items():

@@ -13,6 +13,11 @@ from configs.schema import DatasetConfig, EncoderConfig, SourceConfig
 
 @dataclass(frozen=True)
 class AVExample:
+    """Locate one recording and its optional external audio.
+
+    A media span gives the byte offset and byte count within a shard.
+    """
+
     media_path: str
     dataset: str
     audio_path: str | None = None
@@ -21,6 +26,7 @@ class AVExample:
 
 
 def key_examples(name: str, source: SourceConfig, keys: list[str]) -> list[AVExample]:
+    """Resolve recording keys into media locations in the given order."""
     if source.samples is not None:
         columns = ["media_id", "shard_path", "mp4_offset", "mp4_size"]
         with fsspec.open(source.samples, "rb") as handle:
@@ -42,6 +48,8 @@ def key_examples(name: str, source: SourceConfig, keys: list[str]) -> list[AVExa
 
 
 class ClipDataset(Dataset):
+    """Sample synchronized clips with a repeatable random sequence per index."""
+
     def __init__(self, examples: list[AVExample], config: DatasetConfig, encoder: EncoderConfig) -> None:
         self.config, self.encoder, self.examples = config, encoder, examples
         self.frames = encoder.total_frames
@@ -50,6 +58,7 @@ class ClipDataset(Dataset):
         return self.config.clips
 
     def open(self, example: AVExample) -> tuple[VideoDecoder, AudioDecoder, float, float]:
+        """Return decoders and the start and end of their shared time range in seconds."""
         media = example.media_path
         if example.media_span is not None:
             offset, size = example.media_span
@@ -78,6 +87,13 @@ class ClipDataset(Dataset):
         frames: int | None = None,
         anchored: bool = False,
     ) -> dict[str, Tensor] | None:
+        """Decode a clip from the overlap of the audio and video streams.
+
+        Start is in seconds. With anchored enabled, measure it from the first
+        shared timestamp. With no start, choose one at random.
+        Return None if decoding fails or the shared time range is too short.
+        Return waveform channels in left, right, up, front order.
+        """
         frames, rate = frames or self.frames, self.encoder.video_rate
         duration, margin = frames / rate, 1 / rate
         samples = round(duration * self.encoder.sample_rate)
@@ -91,6 +107,7 @@ class ClipDataset(Dataset):
                 start = begin + start
             if start < begin or start + duration + margin > end:
                 return None
+            # Match each audio step to the video frame at the end of that step.
             pixels = video.get_frames_played_at(seconds=[start + (frame + 1) / rate for frame in range(frames)]).data
             waveform = audio.get_samples_played_in_range(
                 start_seconds=start, stop_seconds=start + duration + margin
@@ -101,11 +118,13 @@ class ClipDataset(Dataset):
             return None
         waveform = waveform[:, :samples]
         if waveform.shape[0] == 4:
+            # Form the left and right inputs from the omni and lateral components.
             omni, left, up, front = waveform
             waveform = torch.stack((omni + left, omni - left, up, front))
         else:
             waveform = torch.cat((waveform, waveform.new_zeros(2, samples)))
         if float(torch.rand(1, generator=generator)) < self.config.mirror_probability:
+            # Swap left and right when the image flips. Keep the up and front channels.
             pixels = pixels.flip(-1)
             waveform = waveform[[1, 0, *range(2, waveform.shape[0])]]
         return {"frames": pixels, "waveform": waveform}
@@ -131,6 +150,12 @@ class ClipDataset(Dataset):
 
 
 class TrainingSegmentDataset(ClipDataset):
+    """Decode adjacent training windows from one recording segment.
+
+    Each segment row gives an example index, an offset in seconds from the
+    overlap start, and the number of complete windows in that segment.
+    """
+
     def __init__(
         self, examples: list[AVExample], segments: np.ndarray, config: DatasetConfig, encoder: EncoderConfig
     ) -> None:
@@ -147,6 +172,7 @@ class TrainingSegmentDataset(ClipDataset):
             frames = self.encoder.total_frames + self.config.window_stride * (int(windows) - 1)
             sample = self.sample(self.examples[int(example_index)], generator, float(start), frames, anchored=True)
             if sample is not None:
+                # Pad short tail segments for batching. The window count excludes the padding.
                 missing = self.frames - sample["frames"].shape[0]
                 return sample | {
                     "frames": torch.cat((sample["frames"], sample["frames"][-1:].expand(missing, -1, -1, -1))),
@@ -159,6 +185,11 @@ class TrainingSegmentDataset(ClipDataset):
 
 
 def build_training_dataset(config: DatasetConfig, encoder: EncoderConfig) -> TrainingSegmentDataset:
+    """Index full segments and usable tails from the training duration tables.
+
+    Apply whole repeats by copying segment rows. Sample a fractional repeat
+    at its configured probability for each row.
+    """
     generator = np.random.default_rng(config.seed)
     examples: list[AVExample] = []
     parts = []
@@ -173,6 +204,7 @@ def build_training_dataset(config: DatasetConfig, encoder: EncoderConfig) -> Tra
             encoder.video_rate,
         )
         full_windows = (length - window) // stride + 1
+        # Reserve the extra frame interval that clip decoding requires.
         usable = (table.duration.to_numpy() - 1 / rate).clip(min=0)
         counts = np.floor(usable * rate / length).astype(np.int64)
         tails = (np.floor((usable * rate - counts * length - window) / stride) + 1).clip(0, full_windows - 1)
@@ -194,6 +226,7 @@ def build_training_dataset(config: DatasetConfig, encoder: EncoderConfig) -> Tra
 
 
 def build_evaluation_datasets(config: DatasetConfig, split: str, encoder: EncoderConfig) -> dict[str, ClipDataset]:
+    """Build one unmirrored clip dataset per available split file."""
     config = config.model_copy(update={"clips": config.validation_clips, "mirror_probability": 0.0})
     datasets = {}
     for name, source in config.sources.items():

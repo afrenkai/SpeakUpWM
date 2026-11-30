@@ -7,6 +7,12 @@ class Schema(BaseModel):
 
 
 class SourceConfig(Schema):
+    """Locate split keys and media for one source.
+
+    Use a media template for files or a samples index for shard byte ranges.
+    Positive weight enables training. Repeats controls how often segments enter the dataset.
+    """
+
     root: str
     audio_root: str | None = None
     splits: str
@@ -19,6 +25,12 @@ class SourceConfig(Schema):
 
 
 class DatasetConfig(Schema):
+    """Configure segment length and window stride in video frames.
+
+    Training uses the duration tables and returns padded segments.
+    Validation samples a fixed number of clips per source.
+    """
+
     sources: dict[str, SourceConfig] = {}
     durations: str | None = None
     segment_frames: int = 96

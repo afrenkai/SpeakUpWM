@@ -9,6 +9,11 @@ from models.world_model import Block
 
 
 def build_optimizer(objective: nn.Module, config: OptimizerConfig) -> Optimizer:
+    """Optimize only trainable parameters.
+
+    In Dion3 mode, use Dion3 for transformer block matrices and AdamW
+    for the remaining trainable parameters.
+    """
     trainable = [parameter for parameter in objective.parameters() if parameter.requires_grad]
     matrices = [
         parameter
