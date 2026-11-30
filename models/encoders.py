@@ -10,7 +10,11 @@ from configs.schema import EncoderConfig
 
 
 class JointEncoder(nn.Module):
+    """
+
+    """
     def __init__(self, config: EncoderConfig) -> None:
+        
         super().__init__()
         self.config = config
         self.backbone = timm.create_model(
@@ -46,6 +50,14 @@ class JointEncoder(nn.Module):
 
     @torch.no_grad()
     def encode_video(self, frames: Tensor) -> Tensor:
+        """
+        norm imgs, squash bt into 1 dim
+        then pass into Dino
+        @param frames: FloatTensor for all read video frames
+
+        Returns:
+            DinoV3 encoded tensor of shape Batch x Time x Patch x Feature
+        """
         images = rearrange(frames.float() / 255, "batch time channel height width -> (batch time) channel height width")
         with torch.autocast(frames.device.type, dtype=torch.bfloat16, enabled=self.config.bfloat16):
             layers = self.backbone.forward_intermediates(
@@ -62,6 +74,7 @@ class JointEncoder(nn.Module):
     def encode_audio(self, waveform: Tensor) -> Tensor:
         config = self.config
         tokens = config.audio_tokens_per_step
+        # sr / fps = how many samples
         step_samples = config.sample_rate // config.video_rate
         context_end = config.context_frames * step_samples
         steps = waveform.shape[-1] // step_samples - config.context_frames
@@ -78,6 +91,7 @@ class JointEncoder(nn.Module):
                     features, "mono native feature -> mono feature (native repeat)", repeat=config.audio_frame_repeat
                 )
                 parts.append(features.float()[..., -kept * tokens :])
+            # expand along ch=2
             channels = rearrange(
                 torch.cat(parts, dim=-1),
                 "(batch channel) feature time -> batch channel feature time",
@@ -96,7 +110,11 @@ class JointEncoder(nn.Module):
                     "(batch channel) frequency time -> batch channel time frequency",
                     batch=waveform.shape[0],
                 )
+
+                # cross corr = conj mul between batch&channel
+                # batch is just shape of waveform
                 cross = spectrum[:, 1] * spectrum[:, 0].conj()
+                # can do irfft
                 correlation = torch.fft.irfft(cross / cross.abs().clamp_min(1e-8), n=self.frame_samples, dim=-1)
                 lag = self.lag_limit
                 delays = torch.cat((correlation[..., -lag:], correlation[..., : lag + 1]), dim=-1)

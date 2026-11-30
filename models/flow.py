@@ -18,7 +18,10 @@ def flow_terms(
     context_video, context_audio = video[:, :context_steps].detach(), audio[:, :context_steps].detach()
     target_video = video[:, context_steps:].detach() - context_video[:, -1:]
     target_audio = audio[:, context_steps:].detach()
+    # pretty standard to make a t_sample() s.t. t ~ logit normal dist between 0 and 1 
+    # for beta timestep scheduling
     time = compute_density_for_timestep_sampling("logit_normal", video.shape[0], 0.0, 1.0, device=video.device)
+    # offset or shift param taken from fluxv3
     time = time / (shift - (shift - 1.0) * time)
     video_noise, audio_noise = torch.randn_like(target_video), torch.randn_like(target_audio)
     video_time, audio_time = rearrange(time, "b -> b 1 1 1"), rearrange(time, "b -> b 1 1")
@@ -38,6 +41,7 @@ def flow_terms(
     video_loss = step_error.mean()
     audio_error = (audio_velocity.float() - (target_audio - audio_noise).float()).square()
     audio_loss = (audio_error * audio_mask).mean() / audio_mask.mean()
+    # L_tot = v + a (no regularization terms)
     return video_loss + audio_loss, video_loss, audio_loss
 
 
