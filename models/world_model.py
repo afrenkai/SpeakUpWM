@@ -1,11 +1,18 @@
 import torch
-from diffusers.models.embeddings import GaussianFourierProjection, get_2d_sincos_pos_embed, get_timestep_embedding
+from diffusers.models.attention import FeedForward
+from diffusers.models.embeddings import (
+    GaussianFourierProjection,
+    TimestepEmbedding,
+    get_2d_sincos_pos_embed,
+    get_timestep_embedding,
+)
 from einops import rearrange, repeat
 from torch import Tensor, nn
 from torch.nn import functional
 from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
 from torch.utils.checkpoint import checkpoint
 from configs.schema import WorldModelConfig
+from utils.determine_attn_backend import figure_out_backend
 
 
 def modulation(dimension: int, outputs: int) -> nn.Sequential:
@@ -65,15 +72,12 @@ class Attention(nn.Module):
         if not isinstance(mask, BlockMask):
             attended = functional.scaled_dot_product_attention(queries, keys, values, attn_mask=mask)
         else:
-            flash = self.backend == "flex_flash" or (
-                self.backend == "auto" and torch.cuda.get_device_capability(query.device)[0] == 9
-            )
             attended = self.flex_attention(
                 queries.to(values.dtype),
                 keys.to(values.dtype),
                 values,
                 block_mask=mask,
-                kernel_options={"BACKEND": "FLASH" if flash else "TRITON"},
+                kernel_options={"BACKEND": "FLASH" if self.backend == "flex_flash" else "TRITON"},
             )
         grid = rearrange(
             attended, "batch head (time token) channel -> batch time token (head channel)", token=query.shape[2]
@@ -81,25 +85,14 @@ class Attention(nn.Module):
         return self.project(grid, "output")
 
 
-class SwiGLU(nn.Module):
-    def __init__(self, dimension: int, mlp_ratio: float) -> None:
-        super().__init__()
-        hidden = int(2 * dimension * mlp_ratio / 3)
-        self.input_projection = nn.Linear(dimension, hidden * 2)
-        self.output_projection = nn.Linear(hidden, dimension)
-
-    def forward(self, tokens: Tensor) -> Tensor:
-        values, gates = self.input_projection(tokens).chunk(2, dim=-1)
-        return self.output_projection(values * functional.silu(gates))
-
-
 class Block(nn.Module):
     def __init__(self, dimension: int, heads: int, mlp_ratio: float, patches: int, backend: str) -> None:
         super().__init__()
         self.patches = patches
+        feed_forward_hidden = int(2 * dimension * mlp_ratio / 3)
         self.self_attention = Attention(dimension, heads, patches, backend)
         self.cross_attention = Attention(dimension, heads, patches, backend)
-        self.feed_forward = SwiGLU(dimension, mlp_ratio)
+        self.feed_forward = FeedForward(dimension, inner_dim=feed_forward_hidden, activation_fn="swiglu")
         self.self_norm = nn.RMSNorm(dimension, elementwise_affine=False)
         self.cross_norm = nn.RMSNorm(dimension, elementwise_affine=False)
         self.feed_forward_norm = nn.RMSNorm(dimension, elementwise_affine=False)
@@ -107,7 +100,7 @@ class Block(nn.Module):
         self.modulation = modulation(dimension, dimension * 9)
         self.audio_layers = nn.ModuleDict(
             {
-                "feed_forward": SwiGLU(dimension, mlp_ratio),
+                "feed_forward": FeedForward(dimension, inner_dim=feed_forward_hidden, activation_fn="swiglu"),
                 "context_norm": nn.RMSNorm(dimension),
                 "modulation": modulation(dimension, dimension * 9),
             }
@@ -195,18 +188,18 @@ class FlowPredictor(nn.Module):
         hidden, grid = config.backbone.hidden_dimension, config.spatial_grid
         patches = grid[0] * grid[1]
         self.activation_checkpointing = False
-        self.backend = config.attention_backend
+        backend = figure_out_backend() if config.attention_backend == "auto" else config.attention_backend
+        self.backend = backend
         self.noise_time_projection = GaussianFourierProjection(hidden // 2, scale=1.0, set_W_to_weight=False, log=False)
         self.null_action = nn.Parameter(torch.zeros(config.action_dimension))
         self.backbone_target_tokens = Tokens(video_dimension, audio_dimension, hidden, grid, channels)
         self.backbone_context_tokens = Tokens(video_dimension, audio_dimension, hidden, grid, channels)
         self.backbone_action_projection = nn.Linear(config.action_dimension, hidden, bias=False)
         self.start_time_embedding, self.duration_embedding, self.context_noise_embedding = (
-            nn.Sequential(nn.Linear(hidden, hidden * 4), nn.SiLU(), nn.Linear(hidden * 4, hidden))
-            for embedding in range(3)
+            TimestepEmbedding(hidden, hidden * 4, out_dim=hidden) for embedding in range(3)
         )
         self.backbone_blocks = nn.ModuleList(
-            Block(hidden, config.backbone.heads, config.mlp_ratio, patches, config.attention_backend)
+            Block(hidden, config.backbone.heads, config.mlp_ratio, patches, backend)
             for layer in range(config.backbone.layers)
         )
         head = config.diffusion_head.hidden_dimension
@@ -217,7 +210,7 @@ class FlowPredictor(nn.Module):
                 "action_projection": nn.Linear(config.action_dimension, head, bias=False),
                 "condition_projection": nn.Linear(hidden, head),
                 "blocks": nn.ModuleList(
-                    Block(head, config.diffusion_head.heads, config.mlp_ratio, patches, config.attention_backend)
+                    Block(head, config.diffusion_head.heads, config.mlp_ratio, patches, backend)
                     for layer in range(config.diffusion_head.layers)
                 ),
                 "video_output": OutputProjection(head, video_dimension),
@@ -238,7 +231,7 @@ class FlowPredictor(nn.Module):
         tokens = patches + noisy_audio.shape[-1] // self.backbone_target_tokens.audio_projection.in_features
         device = noisy_video.device
         frames = repeat(torch.arange(steps, device=device), "time -> (time token)", token=tokens)
-        if self.backend == "sdpa" or (self.backend == "auto" and device.type != "cuda"):
+        if self.backend == "sdpa":
             mask = frames[:, None] >= frames[None, :]
         else:
             mask = create_block_mask(

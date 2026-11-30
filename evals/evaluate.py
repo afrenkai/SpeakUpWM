@@ -5,13 +5,13 @@ import torch
 from torch import Tensor
 from torch.utils.data import DataLoader
 from data.latents import LatentCacheDataset
-from models.speakup import SpeakUp
+from utils.hub import SpeakUpModel
 
 
 @torch.no_grad()
 def main(repository: str, caches: list[Path], output: Path, clips: int, futures: int, steps: int) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = SpeakUp.from_pretrained(repository).to(device)
+    model = SpeakUpModel.from_pretrained(repository).speakup.to(device)
     context = model.context_steps
     summary = {}
     for cache in caches:

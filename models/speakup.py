@@ -1,6 +1,5 @@
 import torch
 from einops import reduce, repeat
-from huggingface_hub import PyTorchModelHubMixin
 from torch import Tensor, nn
 from configs.schema import EncoderConfig, ObjectiveConfig, WorldModelConfig
 from models.encoders import JointEncoder
@@ -18,7 +17,7 @@ class ChannelNormalizer(nn.Module):
         return (latents - self.mean) / self.standard_deviation
 
 
-class SpeakUp(nn.Module, PyTorchModelHubMixin, license="cc-by-4.0", tags=["world-model", "audio-visual"]):
+class SpeakUp(nn.Module):
     def __init__(self, encoder: dict, model: dict, objective: dict) -> None:
         super().__init__()
         self.encoder_config = EncoderConfig.model_validate(encoder)

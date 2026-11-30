@@ -16,6 +16,7 @@ from configs.loading import load_run_settings
 from configs.schema import PretrainConfig, TurnConfig
 from data.latents import LatentCacheDataset, open_event_source
 from models.speakup import SpeakUp
+from utils.hub import SpeakUpModel
 
 
 def pair_features(start_frame: Tensor, end_frame: Tensor, max_shift: int) -> dict[str, Tensor]:
@@ -87,7 +88,7 @@ def main(
 ) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     data = PretrainConfig.model_validate(load_run_settings(config, [])).data
-    model = SpeakUp.from_pretrained(repository).to(device)
+    model = SpeakUpModel.from_pretrained(repository).speakup.to(device)
     anchor = model.context_steps - 1
     rows: dict[str, list[Tensor]] = {}
     for cache in train_caches:
