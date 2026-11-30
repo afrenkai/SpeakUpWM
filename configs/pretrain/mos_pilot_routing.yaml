@@ -1,9 +1,0 @@
-inherit: [mos_pilot.yaml]
-
-optimizer:
-  warmup_steps: 300
-
-trainer:
-  output: ${oc.env:SPEAKUP_RUNS}/mos_pilot_routing
-  max_steps: 600
-  checkpoint_steps: 200

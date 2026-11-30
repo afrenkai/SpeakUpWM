@@ -1,8 +1,0 @@
-inherit: [mos_pilot.yaml]
-
-data:
-  cue_windows: ${oc.env:SPEAKUP_LATENTS}/mvp_actions/cues_train/opencs2_cue/windows.parquet
-  cue_period: 16
-
-trainer:
-  output: ${oc.env:SPEAKUP_RUNS}/mos_pilot_cue
