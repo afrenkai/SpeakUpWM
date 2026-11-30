@@ -6,4 +6,3 @@ data:
       splits: ${.root}/splits/rainbow_six/{split}.txt
       media: ${.root}/media/{key}.mkv
       audio: ${.audio_root}/{key}.mka
-      actions: ${.root}/media/{key}.mcap
