@@ -9,4 +9,4 @@
 set -e
 export SPEAKUP_EXTRA=cpu
 source slurm/environment.sh
-uv run --extra cpu python -m data.durations configs/pretrain/mos_large.yaml "$SPEAKUP_ROOT/durations" --split train --workers 28
+uv run --extra cpu python -m data.durations configs/pretrain/stage1.yaml "$SPEAKUP_ROOT/durations" --split train --workers 28
