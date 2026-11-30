@@ -1,219 +1,280 @@
 import torch
-from beartype import beartype
-from diffusers.models.embeddings import GaussianFourierProjection
+from diffusers.models.embeddings import GaussianFourierProjection, get_2d_sincos_pos_embed, get_timestep_embedding
 from einops import rearrange, repeat
-from jaxtyping import Float, jaxtyped
 from torch import Tensor, nn
-from torch.nn.attention.flex_attention import BlockMask, create_block_mask
+from torch.nn import functional
+from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
 from torch.utils.checkpoint import checkpoint
-from models.ddt import AudioVisualDDTHead
-from models.model_types import AudioTokenConfig, WorldModelConfig
-from models.tokens import AudioVisualTokenProjector
-from models.transformers import AdaptiveAttentionBlock
+from configs.schema import WorldModelConfig
 
 
-def time_embedding(h_dim: int) -> nn.Sequential:
-    """
-    T emb for dit,
-    need to make latent_dim arg and pass both by cfg
-
-    @param h_dim: int = hidden dim
-
-    @param emb_dim: int = embedding dim default 4x h_dim
-
-    Returns:
-        Timestep Embedding (Affine Fn (h,e), sigma, Affine Fn(e, h))
-    """
-    # TODO: refactor all callers to pass emb_dim
-    return nn.Sequential(nn.Linear(h_dim, h_dim * 4), nn.SiLU(), nn.Linear(h_dim * 4, h_dim))
+def modulation(dimension: int, outputs: int) -> nn.Sequential:
+    layer = nn.Linear(dimension, outputs)
+    nn.init.zeros_(layer.weight)
+    nn.init.zeros_(layer.bias)
+    return nn.Sequential(nn.SiLU(), layer)
 
 
-class AudioVisualFlowPredictor(nn.Module):
+class Attention(nn.Module):
+    def __init__(self, dimension: int, heads: int, patches: int, backend: str) -> None:
+        super().__init__()
+        head_dimension = dimension // heads
+        self.heads, self.patches, self.backend = heads, patches, backend
+        self.flex_attention = torch.compile(flex_attention, dynamic=False)
+        self.query_projection = nn.Linear(dimension, dimension)
+        self.key_projection = nn.Linear(dimension, dimension)
+        self.value_projection = nn.Linear(dimension, dimension)
+        self.output_projection = nn.Linear(dimension, dimension)
+        self.query_norm = nn.RMSNorm(head_dimension)
+        self.key_norm = nn.RMSNorm(head_dimension)
+        self.audio_projections = nn.ModuleDict(
+            {
+                "query": nn.Linear(dimension, dimension),
+                "key": nn.Linear(dimension, dimension),
+                "value": nn.Linear(dimension, dimension),
+                "output": nn.Linear(dimension, dimension),
+                "query_norm": nn.RMSNorm(head_dimension),
+                "key_norm": nn.RMSNorm(head_dimension),
+            }
+        )
+
+    def project(self, grid: Tensor, name: str) -> Tensor:
+        video_projection, video_norm = {
+            "query": (self.query_projection, self.query_norm),
+            "key": (self.key_projection, self.key_norm),
+            "value": (self.value_projection, None),
+            "output": (self.output_projection, None),
+        }[name]
+        patches = self.patches
+        projected = torch.cat(
+            (video_projection(grid[:, :, :patches]), self.audio_projections[name](grid[:, :, patches:])), dim=2
+        )
+        if video_norm is None:
+            return projected
+        split = rearrange(projected, "... (head channel) -> ... head channel", head=self.heads)
+        normalized = torch.cat(
+            (video_norm(split[:, :, :patches]), self.audio_projections[f"{name}_norm"](split[:, :, patches:])), dim=2
+        )
+        return rearrange(normalized, "... head channel -> ... (head channel)")
+
+    def forward(self, query: Tensor, context: Tensor, mask: Tensor | BlockMask | None) -> Tensor:
+        queries, keys, values = (
+            rearrange(tokens, "batch time token (head channel) -> batch head (time token) channel", head=self.heads)
+            for tokens in (self.project(query, "query"), self.project(context, "key"), self.project(context, "value"))
+        )
+        if not isinstance(mask, BlockMask):
+            attended = functional.scaled_dot_product_attention(queries, keys, values, attn_mask=mask)
+        else:
+            flash = self.backend == "flex_flash" or (
+                self.backend == "auto" and torch.cuda.get_device_capability(query.device)[0] == 9
+            )
+            attended = self.flex_attention(
+                queries.to(values.dtype),
+                keys.to(values.dtype),
+                values,
+                block_mask=mask,
+                kernel_options={"BACKEND": "FLASH" if flash else "TRITON"},
+            )
+        grid = rearrange(
+            attended, "batch head (time token) channel -> batch time token (head channel)", token=query.shape[2]
+        )
+        return self.project(grid, "output")
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, dimension: int, mlp_ratio: float) -> None:
+        super().__init__()
+        hidden = int(2 * dimension * mlp_ratio / 3)
+        self.input_projection = nn.Linear(dimension, hidden * 2)
+        self.output_projection = nn.Linear(hidden, dimension)
+
+    def forward(self, tokens: Tensor) -> Tensor:
+        values, gates = self.input_projection(tokens).chunk(2, dim=-1)
+        return self.output_projection(values * functional.silu(gates))
+
+
+class Block(nn.Module):
+    def __init__(self, dimension: int, heads: int, mlp_ratio: float, patches: int, backend: str) -> None:
+        super().__init__()
+        self.patches = patches
+        self.self_attention = Attention(dimension, heads, patches, backend)
+        self.cross_attention = Attention(dimension, heads, patches, backend)
+        self.feed_forward = SwiGLU(dimension, mlp_ratio)
+        self.self_norm = nn.RMSNorm(dimension, elementwise_affine=False)
+        self.cross_norm = nn.RMSNorm(dimension, elementwise_affine=False)
+        self.feed_forward_norm = nn.RMSNorm(dimension, elementwise_affine=False)
+        self.context_norm = nn.RMSNorm(dimension)
+        self.modulation = modulation(dimension, dimension * 9)
+        self.audio_layers = nn.ModuleDict(
+            {
+                "feed_forward": SwiGLU(dimension, mlp_ratio),
+                "context_norm": nn.RMSNorm(dimension),
+                "modulation": modulation(dimension, dimension * 9),
+            }
+        )
+
+    def modality(self, grid: Tensor, video: nn.Module, name: str) -> Tensor:
+        patches = self.patches
+        return torch.cat((video(grid[:, :, :patches]), self.audio_layers[name](grid[:, :, patches:])), dim=2)
+
+    def forward(self, grid: Tensor, context: Tensor, condition: Tensor, mask: Tensor | BlockMask) -> Tensor:
+        condition = condition.expand(-1, -1, grid.shape[2], -1) if condition.shape[2] == 1 else condition
+        (
+            self_shift,
+            self_scale,
+            self_gate,
+            cross_shift,
+            cross_scale,
+            cross_gate,
+            feed_shift,
+            feed_scale,
+            feed_gate,
+        ) = self.modality(condition, self.modulation, "modulation").chunk(9, dim=-1)
+        attended = self.self_norm(grid) * (1 + self_scale) + self_shift
+        grid = grid + self_gate * self.self_attention(attended, attended, mask)
+        crossed = self.cross_norm(grid) * (1 + cross_scale) + cross_shift
+        grid = grid + cross_gate * self.cross_attention(
+            crossed, self.modality(context, self.context_norm, "context_norm"), None
+        )
+        fed = self.feed_forward_norm(grid) * (1 + feed_scale) + feed_shift
+        return grid + feed_gate * self.modality(fed, self.feed_forward, "feed_forward")
+
+
+class Tokens(nn.Module):
     def __init__(
-        self, video_dimension: int, audio_dimension: int, audio_tokens: AudioTokenConfig, config: WorldModelConfig
+        self, video_dimension: int, audio_dimension: int, hidden: int, grid: tuple[int, int], channels: int
     ) -> None:
         super().__init__()
-        hidden = config.backbone.hidden_dimension
+        self.hidden, self.channels = hidden, channels
+        self.video_projection = nn.Linear(video_dimension, hidden)
+        self.audio_projection = nn.Linear(audio_dimension, hidden)
+        self.modality_embedding = nn.Embedding(2, hidden)
+        spatial = get_2d_sincos_pos_embed(hidden, grid, output_type="pt").float()
+        channel = get_timestep_embedding(torch.arange(channels).float(), hidden, flip_sin_to_cos=True)
+        self.register_buffer("spatial_positions", spatial, persistent=False)
+        self.register_buffer("channel_positions", channel - channel.mean(dim=0, keepdim=True), persistent=False)
+
+    def forward(self, video: Tensor, audio: Tensor, start: int, action: Tensor | float = 0.0) -> Tensor:
+        steps = video.shape[1]
+        frames = rearrange(
+            get_timestep_embedding(
+                torch.arange(start, start + steps, device=video.device).float(), self.hidden, flip_sin_to_cos=True
+            ),
+            "time hidden -> 1 time 1 hidden",
+        )
+        video_tokens = self.video_projection(video) + self.modality_embedding.weight[0] + frames + action
+        video_tokens = video_tokens + rearrange(self.spatial_positions.to(video), "patch hidden -> 1 1 patch hidden")
+        audio = rearrange(audio, "batch time (channel feature) -> batch time channel feature", channel=self.channels)
+        audio_tokens = (
+            self.audio_projection(audio)
+            + self.modality_embedding.weight[1]
+            + frames
+            + rearrange(self.channel_positions, "channel hidden -> 1 1 channel hidden")
+            + action
+        )
+        return torch.cat((video_tokens, audio_tokens), dim=2)
+
+
+class OutputProjection(nn.Module):
+    def __init__(self, hidden: int, outputs: int) -> None:
+        super().__init__()
+        self.normalization = nn.RMSNorm(hidden, elementwise_affine=False)
+        self.modulation = modulation(hidden, hidden * 2)
+        self.output_projection = nn.Linear(hidden, outputs)
+        nn.init.zeros_(self.output_projection.weight)
+        nn.init.zeros_(self.output_projection.bias)
+
+    def forward(self, tokens: Tensor, condition: Tensor) -> Tensor:
+        shift, scale = self.modulation(condition).chunk(2, dim=-1)
+        return self.output_projection(self.normalization(tokens) * (1 + scale) + shift)
+
+
+class FlowPredictor(nn.Module):
+    def __init__(self, video_dimension: int, audio_dimension: int, channels: int, config: WorldModelConfig) -> None:
+        super().__init__()
+        hidden, grid = config.backbone.hidden_dimension, config.spatial_grid
+        patches = grid[0] * grid[1]
         self.activation_checkpointing = False
-        self.audio_tokens = audio_tokens
-        self.attention_backend = config.attention_backend
+        self.backend = config.attention_backend
         self.noise_time_projection = GaussianFourierProjection(hidden // 2, scale=1.0, set_W_to_weight=False, log=False)
         self.null_action = nn.Parameter(torch.zeros(config.action_dimension))
-        self.fusion_tokens = config.fusion_tokens
-        self.backbone_target_tokens = AudioVisualTokenProjector(
-            video_dimension, audio_dimension, hidden, config.spatial_grid, audio_tokens, config.fusion_tokens
-        )
-        self.backbone_context_tokens = AudioVisualTokenProjector(
-            video_dimension, audio_dimension, hidden, config.spatial_grid, audio_tokens
-        )
+        self.backbone_target_tokens = Tokens(video_dimension, audio_dimension, hidden, grid, channels)
+        self.backbone_context_tokens = Tokens(video_dimension, audio_dimension, hidden, grid, channels)
         self.backbone_action_projection = nn.Linear(config.action_dimension, hidden, bias=False)
-        self.start_time_embedding = time_embedding(hidden)
-        self.duration_embedding = time_embedding(hidden)
-        self.context_noise_embedding = time_embedding(hidden)
+        self.start_time_embedding, self.duration_embedding, self.context_noise_embedding = (
+            nn.Sequential(nn.Linear(hidden, hidden * 4), nn.SiLU(), nn.Linear(hidden * 4, hidden))
+            for embedding in range(3)
+        )
         self.backbone_blocks = nn.ModuleList(
-            AdaptiveAttentionBlock(
-                hidden,
-                config.backbone.heads,
-                config.mlp_ratio,
-                config.attention_backend,
-                config.token_layout(audio_tokens),
-            )
-            for layer_index in range(config.backbone.layers)
+            Block(hidden, config.backbone.heads, config.mlp_ratio, patches, config.attention_backend)
+            for layer in range(config.backbone.layers)
         )
-        self.diffusion_head = AudioVisualDDTHead(video_dimension, audio_dimension, audio_tokens, config)
-
-    def attention_masks(
-        self, target_steps: int, context_steps: int, history_steps: int, video_patches: int, device: torch.device
-    ) -> tuple[Tensor | BlockMask, Tensor | BlockMask | None]:
-        audio, fusion = self.audio_tokens.tokens_per_step, self.fusion_tokens
-        step_groups = torch.cat(
-            (
-                torch.zeros(video_patches, dtype=torch.long, device=device),
-                torch.ones(audio, dtype=torch.long, device=device),
-                torch.full((fusion,), 2, dtype=torch.long, device=device),
-            )
-        )
-        target_groups = repeat(step_groups, "token -> (time token)", time=target_steps)
-        target_frames = repeat(
-            torch.arange(target_steps, device=device), "time -> (time token)", token=step_groups.shape[0]
-        )
-        context_groups = torch.cat(
-            (
-                repeat(step_groups[: video_patches + audio], "token -> (time token)", time=context_steps),
-                torch.ones(history_steps * audio, dtype=torch.long, device=device),
-            )
+        head = config.diffusion_head.hidden_dimension
+        self.diffusion_head = nn.ModuleDict(
+            {
+                "target_tokens": Tokens(video_dimension, audio_dimension, head, grid, channels),
+                "context_tokens": Tokens(video_dimension, audio_dimension, head, grid, channels),
+                "action_projection": nn.Linear(config.action_dimension, head, bias=False),
+                "condition_projection": nn.Linear(hidden, head),
+                "blocks": nn.ModuleList(
+                    Block(head, config.diffusion_head.heads, config.mlp_ratio, patches, config.attention_backend)
+                    for layer in range(config.diffusion_head.layers)
+                ),
+                "video_output": OutputProjection(head, video_dimension),
+                "audio_output": OutputProjection(head, audio_dimension),
+            }
         )
 
-        def self_rule(batch_index: Tensor, head_index: Tensor, query_index: Tensor, key_index: Tensor) -> Tensor:
-            causal = target_frames[query_index] >= target_frames[key_index]
-            if fusion == 0:
-                return causal
-            query_group, key_group = target_groups[query_index], target_groups[key_index]
-            return causal & ((query_group == key_group) | (query_group == 2) | (key_group == 2))
-
-        def context_rule(batch_index: Tensor, head_index: Tensor, query_index: Tensor, key_index: Tensor) -> Tensor:
-            query_group = target_groups[query_index]
-            return (query_group == context_groups[key_index]) | (query_group == 2)
-
-        length, context_length = target_groups.shape[0], context_groups.shape[0]
-        if self.attention_backend == "sdpa":
-            queries, keys = torch.arange(length, device=device), torch.arange(context_length, device=device)
-            self_mask = self_rule(queries, queries, queries[:, None], queries[None, :])
-            context_mask = context_rule(queries, queries, queries[:, None], keys[None, :])
-        else:
-            self_mask = create_block_mask(self_rule, None, None, length, length, device=device)
-            context_mask = create_block_mask(context_rule, None, None, length, context_length, device=device)
-        return self_mask, None if fusion == 0 else context_mask
-
-    @jaxtyped(typechecker=beartype)
-    def flow_condition(
-        self,
-        start_time: Float[Tensor, "batch"],  # noqa: F821
-        end_time: Float[Tensor, "batch"],  # noqa: F821
-        context_noise: Float[Tensor, "batch"] | None,  # noqa: F821
-    ) -> Float[Tensor, "batch hidden"]:
-        level = torch.zeros_like(start_time) if context_noise is None else context_noise
-        return (
-            self.start_time_embedding(self.noise_time_projection(start_time))
-            + self.duration_embedding(self.noise_time_projection(end_time - start_time))
-            + self.context_noise_embedding(self.noise_time_projection(level))
-        )
-
-    @jaxtyped(typechecker=beartype)
-    def backbone_targets(
-        self,
-        noisy_video: Float[Tensor, "batch target_time patch video_feature"],
-        noisy_audio: Float[Tensor, "batch target_time audio_feature"],
-        context_video: Float[Tensor, "batch context_time patch video_feature"],
-        context_audio: Float[Tensor, "batch audio_context_time audio_feature"],
-        target_actions: Float[Tensor, "batch target_time action"],
-        context_actions: Float[Tensor, "batch context_time action"],
-        condition: Float[Tensor, "batch hidden"],
-        attention_mask: Tensor | BlockMask,
-        context_mask: Tensor | BlockMask | None,
-    ) -> Float[Tensor, "batch token hidden"]:
-        targets = self.backbone_target_tokens(
-            noisy_video, noisy_audio, 0, self.backbone_action_projection(target_actions)
-        )
-        context_steps = context_video.shape[1]
-        history_steps = context_audio.shape[1] - context_steps
-        context = self.backbone_context_tokens(
-            context_video,
-            context_audio[:, history_steps:],
-            -context_steps,
-            self.backbone_action_projection(context_actions),
-        )
-        history = (
-            self.backbone_context_tokens.history_tokens(context_audio[:, :history_steps], -context_audio.shape[1])
-            if history_steps
-            else None
-        )
-        global_condition = rearrange(condition, "batch hidden -> batch 1 hidden")
-        for block in self.backbone_blocks:
-            if self.activation_checkpointing and torch.is_grad_enabled():
-                targets = checkpoint(
-                    block,
-                    targets,
-                    context,
-                    global_condition,
-                    attention_mask,
-                    context_mask,
-                    history,
-                    use_reentrant=False,
-                )
-            else:
-                targets = block(targets, context, global_condition, attention_mask, context_mask, history)
-        return targets
-
-    @jaxtyped(typechecker=beartype)
     def forward(
         self,
-        noisy_video: Float[Tensor, "batch target_time patch video_feature"],
-        noisy_audio: Float[Tensor, "batch target_time audio_feature"],
-        start_time: Float[Tensor, "batch"],  # noqa: F821
-        end_time: Float[Tensor, "batch"],  # noqa: F821
-        context_video: Float[Tensor, "batch context_time patch video_feature"],
-        context_audio: Float[Tensor, "batch audio_context_time audio_feature"],
-        actions: Float[Tensor, "batch target_time action"],
-        context_actions: Float[Tensor, "batch context_time action"],
-        context_noise: Float[Tensor, "batch"] | None = None,  # noqa: F821
-    ) -> tuple[
-        Float[Tensor, "batch target_time patch video_feature"],
-        Float[Tensor, "batch target_time audio_feature"],
-    ]:
-        assert torch.all(end_time >= start_time)
-        attention_mask, context_mask = self.attention_masks(
-            noisy_video.shape[1],
-            context_video.shape[1],
-            context_audio.shape[1] - context_video.shape[1],
-            noisy_video.shape[2],
-            noisy_video.device,
+        noisy_video: Tensor,
+        noisy_audio: Tensor,
+        start_time: Tensor,
+        context_video: Tensor,
+        context_audio: Tensor,
+        context_noise: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        steps, patches = noisy_video.shape[1], noisy_video.shape[2]
+        tokens = patches + noisy_audio.shape[-1] // self.backbone_target_tokens.audio_projection.in_features
+        device = noisy_video.device
+        frames = repeat(torch.arange(steps, device=device), "time -> (time token)", token=tokens)
+        if self.backend == "sdpa" or (self.backend == "auto" and device.type != "cuda"):
+            mask = frames[:, None] >= frames[None, :]
+        else:
+            mask = create_block_mask(
+                lambda batch, head, query, key: frames[query] >= frames[key],
+                None,
+                None,
+                len(frames),
+                len(frames),
+                device=device,
+            )
+        level = torch.zeros_like(start_time) if context_noise is None else context_noise
+        condition = (
+            self.start_time_embedding(self.noise_time_projection(start_time))
+            + self.duration_embedding(self.noise_time_projection(torch.zeros_like(start_time)))
+            + self.context_noise_embedding(self.noise_time_projection(level))
         )
-        condition = self.flow_condition(start_time, end_time, context_noise)
-        targets = self.backbone_targets(
-            noisy_video,
-            noisy_audio,
-            context_video,
-            context_audio,
-            actions,
-            context_actions,
-            condition,
-            attention_mask,
-            context_mask,
-        )
-        video_output, audio_output = self.diffusion_head(
-            noisy_video,
-            noisy_audio,
-            context_video,
-            context_audio,
-            actions,
-            targets,
-            condition,
-            attention_mask,
-            context_mask,
-        )
+        action = self.backbone_action_projection(self.null_action)
+        grid = self.backbone_target_tokens(noisy_video, noisy_audio, 0, action)
+        context = self.backbone_context_tokens(context_video, context_audio, -context_video.shape[1], action)
+        checkpointed = self.activation_checkpointing and torch.is_grad_enabled()
+        backbone_condition = rearrange(condition, "batch hidden -> batch 1 1 hidden")
+        for block in self.backbone_blocks:
+            arguments = (grid, context, backbone_condition, mask)
+            grid = checkpoint(block, *arguments, use_reentrant=False) if checkpointed else block(*arguments)
+        head = self.diffusion_head
+        head_condition = head.condition_projection(functional.silu(grid + backbone_condition))
+        grid = head.target_tokens(noisy_video, noisy_audio, 0, head.action_projection(self.null_action))
+        context = head.context_tokens(context_video, context_audio, -context_video.shape[1])
+        for block in head.blocks:
+            arguments = (grid, context, head_condition, mask)
+            grid = checkpoint(block, *arguments, use_reentrant=False) if checkpointed else block(*arguments)
+        video = head.video_output(grid[:, :, :patches], head_condition[:, :, :patches])
+        audio = head.audio_output(grid[:, :, patches:], head_condition[:, :, patches:])
+        audio = rearrange(audio, "batch time token feature -> batch time (token feature)")
         remaining = (1.0 - start_time).clamp_min(0.05)
         return (
-            (video_output - noisy_video) / rearrange(remaining, "batch -> batch 1 1 1"),
-            (audio_output - noisy_audio) / rearrange(remaining, "batch -> batch 1 1"),
+            (video - noisy_video) / rearrange(remaining, "batch -> batch 1 1 1"),
+            (audio - noisy_audio) / rearrange(remaining, "batch -> batch 1 1"),
         )
