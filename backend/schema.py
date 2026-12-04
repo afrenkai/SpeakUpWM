@@ -26,7 +26,7 @@ def normalize_username(value: str) -> str | None:
 class PasswordSettings(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
     session_secret: SecretStr
-    password_hashes: dict[str, SecretStr]
+    password_hashes: dict[str, SecretStr] = Field(default_factory=dict)
 
     @field_validator("session_secret")
     @classmethod
@@ -38,8 +38,6 @@ class PasswordSettings(BaseModel):
     @field_validator("password_hashes")
     @classmethod
     def validate_accounts(cls, accounts: dict[str, SecretStr]) -> dict[str, SecretStr]:
-        if not accounts:
-            raise ValueError("Provision at least one account.")
         for username, password_hash in accounts.items():
             if normalize_username(
                 username
@@ -54,7 +52,7 @@ class PasswordSettings(BaseModel):
     @classmethod
     def from_environment(cls) -> Self:
         try:
-            accounts = loads(os.environ["SPEAKUP_PASSWORD_HASHES"])
+            accounts = loads(os.environ.get("SPEAKUP_PASSWORD_HASHES", "{}"))
             return cls.model_validate(
                 {
                     "password_hashes": accounts,

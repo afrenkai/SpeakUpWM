@@ -38,6 +38,11 @@ class RunStore:
                 )
                 """)
             connection.execute("""
+                CREATE TABLE IF NOT EXISTS registered_users (
+                    account_xid UUID PRIMARY KEY REFERENCES users(account_xid)
+                )
+                """)
+            connection.execute("""
                 CREATE TABLE IF NOT EXISTS runs (
                     run_id UUID PRIMARY KEY,
                     owner UUID NOT NULL REFERENCES users(account_xid),
@@ -52,22 +57,48 @@ class RunStore:
                 )
                 """)
             connection.begin()
-            connection.execute("UPDATE users SET password_hash = NULL")
-            connection.executemany(
-                """
-                INSERT INTO users VALUES (?, ?, ?)
-                ON CONFLICT (username) DO UPDATE SET password_hash = excluded.password_hash
-                """,
-                [
-                    (uuid4(), username, password_hash.get_secret_value())
-                    for username, password_hash in accounts.items()
-                ],
-            )
+            connection.execute("""
+                UPDATE users SET password_hash = NULL
+                WHERE account_xid NOT IN (SELECT account_xid FROM registered_users)
+                """)
+            if accounts:
+                connection.executemany(
+                    """
+                    INSERT INTO users (account_xid, username, password_hash)
+                    SELECT ?, ?, ?
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM registered_users JOIN users USING (account_xid)
+                        WHERE users.username = ?
+                    )
+                    ON CONFLICT (username) DO UPDATE SET password_hash = excluded.password_hash
+                    """,
+                    [
+                        (uuid4(), username, password_hash.get_secret_value(), username)
+                        for username, password_hash in accounts.items()
+                    ],
+                )
             connection.commit()
             rows = connection.execute(
                 "SELECT account_xid FROM users WHERE password_hash IS NOT NULL"
             ).fetchall()
         return frozenset(account_xid for (account_xid,) in rows)
+
+    def register(self, username: str, password_hash: str) -> UUID | None:
+        with duckdb.connect(self.database) as connection:
+            connection.begin()
+            row = connection.execute(
+                """
+                INSERT INTO users (account_xid, username, password_hash)
+                VALUES (?, ?, ?)
+                ON CONFLICT (username) DO NOTHING
+                RETURNING account_xid
+                """,
+                [uuid4(), username, password_hash],
+            ).fetchone()
+            if row is not None:
+                connection.execute("INSERT INTO registered_users VALUES (?)", [row[0]])
+            connection.commit()
+        return row[0] if row is not None else None
 
     def credentials(self, username: str | None) -> tuple[UUID, str] | None:
         with duckdb.connect(self.database) as connection:

@@ -1,6 +1,6 @@
-from asyncio import Semaphore, to_thread
+from asyncio import Lock, Semaphore, to_thread
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from math import isqrt, sqrt
 from pathlib import Path
@@ -52,7 +52,7 @@ def create_app(
     replay: AmbulanceReplay | None = None,
 ) -> FastAPI:
     store = RunStore(settings.data_path)
-    access = DemoSession(store)
+    access = DemoSession(store, worker.commit)
     queue = ForecastQueue(settings, encoder, store, worker)
     frontend = (
         frontend_path
@@ -140,12 +140,14 @@ def create_app(
 
 
 class DemoSession:
-    def __init__(self, runs: RunStore) -> None:
+    def __init__(self, runs: RunStore, commit: Callable[[], Awaitable[None]]) -> None:
         self.runs = runs
+        self.commit = commit
         self.hasher = PasswordHasher()
         self.dummy_hash = self.hasher.hash(token_urlsafe(32))
         self.attempts: deque[float] = deque()
         self.verification_slots = Semaphore(2)
+        self.registration_lock = Lock()
         self.active_accounts: frozenset[UUID] = frozenset()
 
     def user(self, request: Request) -> UUID | None:
@@ -183,14 +185,14 @@ class DemoSession:
         self.check_csrf(request, request.headers.get("X-CSRF-Token", ""))
         return account_xid
 
-    def check_login_budget(self) -> None:
+    def check_account_budget(self) -> None:
         now = monotonic()
         while self.attempts and self.attempts[0] <= now - 60:
             self.attempts.popleft()
         if len(self.attempts) >= 20:
             raise HTTPException(
                 429,
-                "Too many sign-in attempts. Try again in a minute.",
+                "Too many account requests. Try again in a minute.",
                 headers={"Retry-After": "60"},
             )
         self.attempts.append(now)
@@ -204,25 +206,51 @@ class DemoSession:
             return None
         return account_xid
 
+    def sign_in(self, request: Request, account_xid: UUID) -> RedirectResponse:
+        request.session.clear()
+        request.session.update(account_xid=str(account_xid), csrf=token_urlsafe(32))
+        return RedirectResponse("/", status_code=303)
+
     def router(self) -> APIRouter:
         router = APIRouter()
 
         @router.post("/login")
         async def login(request: Request) -> Response:
-            fields = await read_login_form(request)
-            self.check_csrf(request, fields["csrf"][0])
-            self.check_login_budget()
-            username = normalize_username(fields["username"][0])
-            password = fields["password"][0]
+            fields = await read_account_form(request)
+            self.check_csrf(request, fields["csrf"])
+            self.check_account_budget()
+            username = normalize_username(fields["username"])
+            password = fields["password"]
             if not 1 <= len(password) <= 256:
                 return RedirectResponse("/?login=failed", status_code=303)
             async with self.verification_slots:
                 account_xid = await to_thread(self.verify_password, username, password)
-            if account_xid not in self.active_accounts:
+            if account_xid is None or account_xid not in self.active_accounts:
                 return RedirectResponse("/?login=failed", status_code=303)
-            request.session.clear()
-            request.session.update(account_xid=str(account_xid), csrf=token_urlsafe(32))
-            return RedirectResponse("/", status_code=303)
+            return self.sign_in(request, account_xid)
+
+        @router.post("/register")
+        async def register(request: Request) -> Response:
+            fields = await read_account_form(request)
+            self.check_csrf(request, fields["csrf"])
+            if self.user(request) is not None:
+                return RedirectResponse("/", status_code=303)
+            self.check_account_budget()
+            username = normalize_username(fields["username"])
+            password = fields["password"]
+            if username is None or not 15 <= len(password) <= 256:
+                return RedirectResponse("/?register=invalid", status_code=303)
+            async with self.verification_slots:
+                password_hash = await to_thread(self.hasher.hash, password)
+            async with self.registration_lock:
+                account_xid = await to_thread(
+                    self.runs.register, username, password_hash
+                )
+                if account_xid is None:
+                    return RedirectResponse("/?register=taken", status_code=303)
+                self.active_accounts |= {account_xid}
+                await self.commit()
+            return self.sign_in(request, account_xid)
 
         @router.post("/logout")
         async def logout(request: Request) -> Response:
@@ -233,16 +261,16 @@ class DemoSession:
         return router
 
 
-async def read_login_form(request: Request) -> dict[str, list[str]]:
+async def read_account_form(request: Request) -> dict[str, str]:
     content_type = (
         request.headers.get("content-type", "").partition(";")[0].strip().lower()
     )
     if content_type != "application/x-www-form-urlencoded":
-        raise HTTPException(415, "Use the sign-in form.")
+        raise HTTPException(415, "Use the account form.")
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > 4096:
-            raise HTTPException(413, "Sign-in form is too large.")
+            raise HTTPException(413, "Account form is too large.")
         body.extend(chunk)
     try:
         fields = parse_qs(
@@ -252,12 +280,12 @@ async def read_login_form(request: Request) -> dict[str, list[str]]:
             max_num_fields=3,
         )
     except ValueError:
-        raise HTTPException(400, "Use the sign-in form.") from None
+        raise HTTPException(400, "Use the account form.") from None
     if fields.keys() != {"username", "password", "csrf"} or any(
         len(values) != 1 for values in fields.values()
     ):
-        raise HTTPException(400, "Use the sign-in form.")
-    return fields
+        raise HTTPException(400, "Use the account form.")
+    return {name: values[0] for name, values in fields.items()}
 
 
 async def upload_chunks(clip: UploadFile) -> AsyncIterator[bytes]:
@@ -305,6 +333,7 @@ def demo_router(
                 "runs": runs,
                 "csrf": access.csrf_token(request),
                 "login_failed": request.query_params.get("login") == "failed",
+                "registration": request.query_params.get("register"),
                 "model": settings.model_path,
                 "forecast_image_size": queue.encoder.image_size,
                 "has_policy": settings.policy_path is not None,

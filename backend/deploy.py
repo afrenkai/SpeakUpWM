@@ -377,7 +377,7 @@ class ModalForecastWorker:
         modal.Secret.from_name(
             os.environ.get("SPEAKUP_AUTH_XID", "speakup-auth-unconfigured"),
             environment_name="main",
-            required_keys=["SPEAKUP_PASSWORD_HASHES", "SPEAKUP_SESSION_SECRET"],
+            required_keys=["SPEAKUP_SESSION_SECRET"],
         ),
     ],
 )

@@ -62,16 +62,32 @@
     {% include "runs.html" %}
     <footer><small>Model {{ model }}{% if has_policy %} · Stage 2 inspection policy{% endif %} · {{ forecast_image_size }} × {{ forecast_image_size }} px forecast input</small></footer>
     {% else %}
-    <h2>Sign in to the demo</h2>
-    {% if login_failed %}<p class="error" role="alert">Check your username and password and try again.</p>{% endif %}
-    <form method="post" action="/login">
+    <h2>{{ "Create a demo account" if registration else "Sign in to the demo" }}</h2>
+    {% if registration == "taken" %}
+    <p class="error" role="alert">That username is taken. Choose another or sign in.</p>
+    {% elif registration == "invalid" %}
+    <p class="error" role="alert">Check the username and password requirements and try again.</p>
+    {% elif login_failed %}
+    <p class="error" role="alert">Check your username and password and try again.</p>
+    {% endif %}
+    {% if registration %}
+    <p>Use 3–64 letters, digits, dots, underscores, or hyphens for your username. Start with a letter or digit. Use a password of at least 15 characters.</p>
+    {% endif %}
+    <form method="post" action="{{ '/register' if registration else '/login' }}">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <label>Username <input name="username" autocomplete="username" spellcheck="false"
-                             autocapitalize="none" maxlength="64" required></label>
-      <label>Password <input type="password" name="password" autocomplete="current-password"
-                             maxlength="256" required></label>
-      <button type="submit">Sign in</button>
+                             autocapitalize="none" {% if registration %}minlength="3"{% endif %} maxlength="64" required></label>
+      <label>Password <input type="password" name="password" autocomplete="{{ 'new-password' if registration else 'current-password' }}"
+                             {% if registration %}minlength="15"{% endif %} maxlength="256" required></label>
+      <button type="submit">{{ "Create account" if registration else "Sign in" }}</button>
     </form>
+    {% if registration %}
+    <p><a href="/">Back to sign-in</a></p>
+    {% else %}
+    <form method="get" action="/">
+      <button type="submit" name="register" value="1">Register</button>
+    </form>
+    {% endif %}
     {% endif %}
   </main>
 </body>
