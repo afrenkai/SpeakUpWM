@@ -178,23 +178,13 @@ model_environment = {
 }
 cpu_image = cpu_image_for(project, model_environment)
 gpu_image = gpu_image_for(project, settings, model_environment)
-local_replays = ReplayAssets(directory=project / "backend" / "replay_assets")
-web_image = cpu_image.add_local_dir(
-    local_replays.directory,
-    "/opt/speakup/replay_assets",
-    ignore=~modal.FilePatternMatcher(
-        *(path.name for path in local_replays.footage().values())
-    ),
-)
 
 with cpu_image.imports():
     from fastapi import FastAPI
+    from backend.ambulance_media import prepare_ambulance_observation
     from backend.media import InvalidClip, load_encoder_config, prepare_context
     from backend.runs import AmbulanceReplay
     from backend.server import create_app
-
-with web_image.imports():
-    from backend.ambulance_media import prepare_ambulance_observation
 
 with gpu_image.imports():
     from sglang_omni.config import FactoryArgs, PipelineConfig, StageConfig
@@ -366,7 +356,7 @@ class ModalForecastWorker:
 
 
 @app.function(
-    image=web_image,
+    image=cpu_image,
     cpu=2,
     memory=4096,
     max_containers=1,
@@ -390,7 +380,7 @@ def web() -> FastAPI:
         runtime.model_path, runtime.model_revision
     ).model_copy(update={"image_size": runtime.image_size})
     worker = ModalForecastWorker()
-    assets = ReplayAssets(directory=Path("/opt/speakup/replay_assets"))
+    assets = ReplayAssets(directory=runtime.data_path / "replay_assets")
     replay = (
         AmbulanceReplay(assets, runtime.data_path, worker)
         if runtime.model_path == TurnBundle().base_model
