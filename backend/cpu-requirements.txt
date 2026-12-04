@@ -1,0 +1,15 @@
+modal==1.6.1
+torch==2.14.1+cpu
+torchcodec==0.17.0+cpu
+numpy==2.3.5
+huggingface-hub>=1.33
+beartype==0.22.9
+jaxtyping==0.3.11
+safetensors>=0.7
+fastapi>=0.115,<1
+duckdb==1.5.6
+jinja2>=3.1,<4
+pillow==13.0.0
+python-multipart
+argon2-cffi==25.1.0
+itsdangerous>=2.2,<3

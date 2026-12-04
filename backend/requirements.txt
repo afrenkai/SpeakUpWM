@@ -1,0 +1,7 @@
+sglang-omni==0.2.0
+modal==1.6.1
+timm==1.0.30
+diffusers==0.40.0
+beartype==0.22.9
+jaxtyping==0.3.11
+torchao==0.17.0

@@ -1,0 +1,6 @@
+split: test
+maps: []
+clips_per_match: 6
+rounds_to_try: 30
+windows_to_try: 3
+shard_origin: https://huggingface.co/datasets/ArnieRamesh/CounterStrike-1K-360-wds/resolve/main

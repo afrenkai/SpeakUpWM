@@ -1,0 +1,8 @@
+checkpoint: ${oc.env:SPEAKUP_ROOT}/stage1/mot_large/checkpoint-70000
+output: ${oc.env:SPEAKUP_SFT_OUTPUT}
+caches:
+  - ${oc.env:SPEAKUP_ROOT}/latents/mvp_actions/cues_train/opencs2_cue
+  - ${oc.env:SPEAKUP_ROOT}/latents/mvp_actions/cues_train/opencs2_silent
+  - ${oc.env:SPEAKUP_ROOT}/latents/mvp_actions/cues_train/opencs2_none
+recorded_controls:
+  axis_scales: [128.0, 128.0, 1.0, 1.0]

@@ -1,0 +1,22 @@
+<section id="turn-status" aria-labelledby="turn-heading"
+         {% if status.state == "pending" %}hx-get="/replays/ambulance/status" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
+  <h2 id="turn-heading">Camera turn decisions</h2>
+  {% if status.state == "complete" %}
+    {% set labels = {"stereo": "Stereo", "video_only": "Video only", "mono": "Dual mono",
+                     "muted_stereo": "Stereo head with muted audio", "swapped": "Swapped ears"} %}
+    <dl>
+      {% for decision in status.decisions %}
+      <dt>{{ labels[decision.mode.value] }}</dt>
+      <dd>{% if decision.yaw %}{{ "Left" if decision.yaw < 0 else "Right" }} {{ "%g"|format(decision.yaw|abs) }}°{% else %}Hold{% endif %}</dd>
+      {% endfor %}
+    </dl>
+    <p><a href="/replays/ambulance/candidates">Download candidate latents</a></p>
+  {% elif status.state == "pending" %}
+    <p role="status"><progress aria-label="Ambulance replay pending"></progress> Scoring the three turns…</p>
+  {% else %}
+    {% if status.state == "failed" %}<p class="error" role="alert">The turn could not be scored. Try again.</p>{% endif %}
+    <button type="button" hx-post="/replays/ambulance" hx-target="#turn-status" hx-swap="outerHTML" hx-disabled-elt="this">
+      Run ambulance example
+    </button>
+  {% endif %}
+</section>

@@ -6,11 +6,13 @@ authors = [{ name = "afrenkai", email = "frenkartemcool1@gmail.com" }]
 requires-python = ">=3.12"
 dependencies = [
     "accelerate>=1.15.0",
+    "beartype>=0.22.9",
     "diffusers",
     "einops",
     "fsspec",
     "gram-newton-schulz-ampere; sys_platform == 'linux'",
     "huggingface-hub[hf-xet]>=1.33.0",
+    "jaxtyping>=0.3.11",
     "numpy",
     "omegaconf",
     "pandas",
@@ -48,11 +50,12 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["configs*", "data*", "evals*", "models*", "training*"]
+include = ["configs*", "models*", "stage1*", "stage2*", "utils*"]
 namespaces = true
 
 [tool.setuptools.package-data]
-configs = ["*.yaml", "**/*.yaml"]
+stage1 = ["configs/*.yaml", "configs/**/*.yaml"]
+"stage2.configs" = ["*.yaml"]
 
 [tool.black]
 line-length = 120

@@ -1,0 +1,26 @@
+inherit: [transition.yaml]
+
+fit:
+  caches:
+    - ${oc.env:SPEAKUP_STAGE2}/cache/opencs2-0
+    - ${oc.env:SPEAKUP_STAGE2}/cache/opencs2-1
+    - ${oc.env:SPEAKUP_STAGE2}/cache/sphere360-0
+    - ${oc.env:SPEAKUP_STAGE2}/cache/sphere360-1
+    - ${oc.env:SPEAKUP_STAGE2}/cache/panorama-train-0
+    - ${oc.env:SPEAKUP_STAGE2}/cache/panorama-train-1
+    - ${oc.env:SPEAKUP_STAGE2}/cache/panorama-train-2
+observational_caches:
+  - ${oc.env:SPEAKUP_STAGE2}/cache/fairplay
+  - ${oc.env:SPEAKUP_STAGE2}/cache/greatest_hits
+
+transition:
+  warm_start: ${oc.env:SPEAKUP_AC_WARM_START}/fit/transition.safetensors
+  single_batch: 8
+  paired_batch: 3
+  learning_rate: 0.00018
+  paired_sources: [panorama-train, sphere360]
+  model:
+    camera:
+      field_of_view: ${data.field_of_view_degrees}
+      overlap_residual: 0.35
+      uncovered_residual: 1.5

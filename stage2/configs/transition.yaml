@@ -1,0 +1,16 @@
+inherit: [stage2_scale.yaml]
+
+transition:
+  output: ${oc.env:SPEAKUP_AC}/fit
+  model: {width: 128, layers: 3, heads: 4, grid: 8, chunk: 4}
+  epochs: 1
+  single_batch: 12
+  paired_batch: 2
+  workers: 2
+  learning_rate: 0.0003
+  audio_dropout: 0.25
+  audio_weight: 0.25
+  rollout_weight: 1.0
+  pairing_weight: 0.15
+  pairing_temperature: 0.05
+  paired_sources: [panorama-train, sphere360, synthetic]

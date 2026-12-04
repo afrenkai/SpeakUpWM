@@ -1,5 +1,6 @@
-from typing import Literal
-from pydantic import BaseModel, ConfigDict
+from pathlib import Path
+from typing import Literal, Self
+from pydantic import BaseModel, ConfigDict, PositiveFloat
 
 
 class Schema(BaseModel):
@@ -7,11 +8,6 @@ class Schema(BaseModel):
 
 
 class SourceConfig(Schema):
-    """Locate split keys and media for one source.
-
-    Use a media template for files or a samples index for shard byte ranges.
-    Positive weight enables training. Repeats controls how often segments enter the dataset.
-    """
 
     root: str
     audio_root: str | None = None
@@ -25,11 +21,6 @@ class SourceConfig(Schema):
 
 
 class DatasetConfig(Schema):
-    """Configure segment length and window stride in video frames.
-
-    Training uses the duration tables and returns padded segments.
-    Validation samples a fixed number of clips per source.
-    """
 
     sources: dict[str, SourceConfig] = {}
     durations: str | None = None
@@ -70,6 +61,12 @@ class StageConfig(Schema):
     layers: int
 
 
+class RecordedControlsConfig(Schema):
+    buttons: int = 261
+    axis_scales: tuple[PositiveFloat, ...]
+    validity_flag: bool = False
+
+
 class WorldModelConfig(Schema):
     action_dimension: int = 64
     attention_backend: Literal["auto", "sdpa", "flex", "flex_flash"] = "auto"
@@ -77,12 +74,26 @@ class WorldModelConfig(Schema):
     backbone: StageConfig
     diffusion_head: StageConfig
     mlp_ratio: float = 2.0
+    recorded_controls: RecordedControlsConfig | None = None
+
+    def grid_for_image_size(self, encoder: EncoderConfig, image_size: int) -> tuple[int, int]:
+        rows, columns = self.spatial_grid
+        if rows != columns or rows < 1 or encoder.image_size < rows or encoder.image_size % rows:
+            raise ValueError("Larger-grid inference requires a square grid of whole patches.")
+        patch_size = encoder.image_size // rows
+        if image_size < encoder.image_size or image_size % patch_size:
+            raise ValueError(f"Image size must be at least {encoder.image_size} and divisible by {patch_size}.")
+
+        grid_size = image_size // patch_size
+        return grid_size, grid_size
 
 
 class ObjectiveConfig(Schema):
     time_shift: float = 3.0
+    audio_time_shift: PositiveFloat | None = None
     context_noise: float = 0.0
     video_context_dropout: float = 0.0
+    context_audio: Literal["all", "stereo", "muted"] = "all"
 
 
 class OptimizerConfig(Schema):
@@ -125,18 +136,6 @@ class PretrainConfig(Schema):
     optimizer: OptimizerConfig = OptimizerConfig()
     trainer: TrainerConfig
 
-
-class TurnConfig(Schema):
-    horizons: tuple[int, ...] = (4, 12, 28)
-    kinds: tuple[str, ...] = ("pooled_pair", "column_difference", "shift_correlation")
-    variants: tuple[Literal["true", "muted", "swapped"], ...] = ("true", "muted", "swapped")
-    max_shift: int = 6
-    mouse_axis: int = 261
-    minimum_degrees: float = 15.0
-    degrees_per_count: float = 0.022
-    futures: int = 16
-    steps: int = 8
-    probe_weight_decay: float = 1e-3
-    probe_iterations: int = 200
-    bootstrap_draws: int = 1000
-    seed: int = 0
+    @classmethod
+    def from_checkpoint(cls, checkpoint: Path) -> Self:
+        return cls.model_validate_json((checkpoint.parent / "config.json").read_text())

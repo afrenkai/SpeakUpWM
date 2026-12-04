@@ -1,0 +1,46 @@
+inherit: [stage2.yaml]
+
+data:
+  cases_per_recording: {train: 24}
+  synthetic_scenes: 1024
+  held_out_media_tokens: [RbgxpagCY_c]
+  source_catalogs:
+    vggsound: ${oc.env:SPEAKUP_ROOT}/catalog_mvp_v1/VGGSound_sources.jsonl
+  source_clips:
+    opencs2: 12000
+    opencs2-test: 144
+    sphere360: 1500
+    audioset: 1500
+    d2e: 1500
+    fairplay: 1500
+    greatest_hits: 1500
+    kinetics400: 1500
+    tau_av: 1500
+    vggsound: 1500
+fit:
+  caches:
+    - ${oc.env:SPEAKUP_STAGE2}/cache/opencs2-0
+    - ${oc.env:SPEAKUP_STAGE2}/cache/opencs2-1
+    - ${oc.env:SPEAKUP_STAGE2}/cache/opencs2-2
+    - ${oc.env:SPEAKUP_STAGE2}/cache/opencs2-3
+    - ${oc.env:SPEAKUP_STAGE2}/cache/opencs2-4
+    - ${oc.env:SPEAKUP_STAGE2}/cache/opencs2-5
+    - ${oc.env:SPEAKUP_STAGE2}/cache/sphere360-0
+    - ${oc.env:SPEAKUP_STAGE2}/cache/sphere360-1
+    - ${oc.env:SPEAKUP_STAGE2}/cache/panorama-train-0
+    - ${oc.env:SPEAKUP_STAGE2}/cache/panorama-train-1
+    - ${oc.env:SPEAKUP_STAGE2}/cache/panorama-train-2
+    - ${oc.env:SPEAKUP_STAGE2}/cache/synthetic-0
+    - ${oc.env:SPEAKUP_STAGE2}/cache/synthetic-1
+  recorded_controls: {buttons: 0, axis_scales: [2.816, 2.816, 1.0, 1.0], validity_flag: true}
+  resume: true
+  workers: 2
+observational_caches:
+  - ${oc.env:SPEAKUP_STAGE2}/cache/audioset
+  - ${oc.env:SPEAKUP_STAGE2}/cache/d2e
+  - ${oc.env:SPEAKUP_STAGE2}/cache/fairplay
+  - ${oc.env:SPEAKUP_STAGE2}/cache/greatest_hits
+  - ${oc.env:SPEAKUP_STAGE2}/cache/kinetics400
+  - ${oc.env:SPEAKUP_STAGE2}/cache/tau_av
+  - ${oc.env:SPEAKUP_STAGE2}/cache/vggsound
+training_epochs: 2

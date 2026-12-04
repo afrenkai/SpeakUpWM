@@ -1,0 +1,7 @@
+argon2-cffi==25.1.0
+argon2-cffi-bindings==26.2.0
+duckdb==1.5.6
+huggingface-hub==2.5.0
+itsdangerous==2.2.0
+torch==2.14.1+cpu
+torchcodec==0.17.0+cpu

@@ -1,0 +1,16 @@
+seed: 67
+starss_record: 23735039
+recordings: [64, 24, 32]
+windows_per_recording: 6
+sphere_recordings: [192, 48, 64]
+context_seconds: 1.0
+future_seconds: 0.4
+minimum_spacing_seconds: 1.5
+field_of_view: 76.0
+turn_degrees: 48.0
+fit_width: 128
+batch_size: 16
+epochs: 40
+patience: 6
+bootstrap_draws: 1500
+move_cost: 0.05

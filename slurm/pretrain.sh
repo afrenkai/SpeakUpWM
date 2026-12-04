@@ -9,5 +9,5 @@
 #SBATCH -C "H200"
 #SBATCH --output=%x_%j.log
 set -e
-source slurm/environment.sh
-uv run --extra "$SPEAKUP_EXTRA" torchrun --standalone --nproc_per_node "$SLURM_GPUS_ON_NODE" -m training.pretrain "${CONFIG:-configs/pretrain/stage1.yaml}"
+source slurm/environment.sh dotenv
+uv run --extra "$SPEAKUP_EXTRA" torchrun --standalone --nproc_per_node "$SLURM_GPUS_ON_NODE" -m stage1.pretrain "${CONFIG:-stage1/configs/pretrain.yaml}"

@@ -16,3 +16,4 @@ vizdoom-crash.log
 .env.*
 logs/
 .vscode/
+*.mp4

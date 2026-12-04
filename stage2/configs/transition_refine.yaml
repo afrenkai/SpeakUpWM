@@ -1,0 +1,17 @@
+inherit: [transition.yaml]
+
+transition:
+  paired_batch: 4
+  learning_rate: 0.00012
+  paired_sources: [panorama-train, sphere360]
+
+refinement:
+  warm_start: ${oc.env:SPEAKUP_AC_WARM_START}/fit
+  validation: ${oc.env:SPEAKUP_STAGE2}/cache/panorama-validation
+  inverse_width: 128
+  inverse_epochs: 12
+  inverse_batch: 64
+  inverse_learning_rate: 0.001
+  minimum_sign_accuracy: 0.8
+  difference_weight: 1.5
+  inverse_weight: 0.35
