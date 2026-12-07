@@ -4,25 +4,33 @@ const timeLabel = document.querySelector("#latent-time");
 const playButton = document.querySelector("#latent-play");
 const audioContext = document.querySelector("#audio-latents").getContext("2d");
 const audioReadouts = ["audio-left", "audio-right", "audio-spatial"].map((id) => document.getElementById(id));
+
 const panels = Array.from(document.querySelectorAll(".video-latents"), (canvas, index) => {
-  const {grid_size, video_rgb} = latents.panels[index];
-  const video = canvas.getContext("2d");
-  const patches = document.createElement("canvas");
-  patches.width = patches.height = grid_size;
-  const context = patches.getContext("2d");
-  const pixels = context.createImageData(grid_size, grid_size);
-  video.imageSmoothingQuality = "high";
-  return {canvas, video, patches, context, pixels, video_rgb};
+  const context = canvas.getContext("2d");
+  context.imageSmoothingQuality = "high";
+  return {context, preview: latents.panels[index].preview_png, strip: null};
 });
 let playback = null;
 
+async function loadVideoPreviews() {
+  const results = await Promise.allSettled(panels.map(async (panel) => {
+    const png = Uint8Array.from(atob(panel.preview), (byte) => byte.charCodeAt(0));
+    panel.strip = await createImageBitmap(new Blob([png], {type: "image/png"}));
+  }));
+  drawVideo(Number(timeline.value));
+  if (results.some((result) => result.status === "rejected")) {
+    const message = document.createElement("p");
+    message.setAttribute("role", "status");
+    message.textContent = "Some forecast images could not be displayed.";
+    playButton.after(message);
+  }
+}
+
 function drawVideo(step) {
-  for (const {canvas, video, patches, context, pixels, video_rgb} of panels) {
-    video_rgb[step].forEach(([red, green, blue], patch) => {
-      pixels.data.set([red, green, blue, 255], patch * 4);
-    });
-    context.putImageData(pixels, 0, 0);
-    video.drawImage(patches, 0, 0, canvas.width, canvas.height);
+  for (const {context, strip} of panels) {
+    if (!strip) continue;
+    const size = strip.width;
+    context.drawImage(strip, 0, step * size, size, size, 0, 0, context.canvas.width, context.canvas.height);
   }
 }
 
@@ -97,3 +105,4 @@ timeline.addEventListener("input", () => {
   showStep();
 });
 showStep();
+loadVideoPreviews();

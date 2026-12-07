@@ -12,6 +12,7 @@ from backend.schema import (
     DeploymentSettings,
     ForecastOptions,
     ForecastRun,
+    ForecastSubmission,
     ForecastWorker,
     ReplayAssets,
     ReplayDecision,
@@ -203,7 +204,9 @@ class ForecastQueue:
         filename: str,
         chunks: AsyncIterable[bytes],
         options: ForecastOptions,
-    ) -> UUID:
+        *,
+        auto_start: bool = False,
+    ) -> ForecastSubmission:
         clip = bytearray()
         async for chunk in chunks:
             if len(clip) + len(chunk) > self.settings.max_clip_bytes:
@@ -213,10 +216,14 @@ class ForecastQueue:
             clip.extend(chunk)
         if not clip:
             raise HTTPException(422, "Upload an audio-video clip.")
-        context = await self.worker.prepare(bytes(clip), options.start, self.encoder)
-        if isinstance(context, str):
-            raise HTTPException(422, context)
-        return await self.submit_context(owner, filename, context, options)
+        start = None if auto_start else options.start
+        prepared = await self.worker.prepare(bytes(clip), start, self.encoder)
+        if isinstance(prepared, str):
+            raise HTTPException(422, prepared)
+        context, resolved_start = prepared
+        resolved_options = options.model_copy(update={"start": resolved_start})
+        run_id = await self.submit_context(owner, filename, context, resolved_options)
+        return ForecastSubmission(run_id, resolved_start)
 
     async def submit_context(
         self, owner: UUID, filename: str, context: bytes, options: ForecastOptions

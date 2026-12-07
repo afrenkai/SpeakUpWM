@@ -5,7 +5,7 @@ from enum import StrEnum
 from json import JSONDecodeError, loads
 from pathlib import Path
 from re import fullmatch
-from typing import Literal, Protocol, Self, TypedDict
+from typing import Literal, NamedTuple, Protocol, Self, TypedDict
 from uuid import UUID
 from pydantic import (
     BaseModel,
@@ -17,7 +17,7 @@ from pydantic import (
 )
 from configs.schema import EncoderConfig
 
-
+#lololol
 def normalize_username(value: str) -> str | None:
     cleaned = value.strip().lower()
     return cleaned if fullmatch(r"[a-z0-9][a-z0-9_.-]{2,63}", cleaned) else None
@@ -102,6 +102,11 @@ class ForecastOptions(BaseModel):
     compare: bool = False
 
 
+class ForecastSubmission(NamedTuple):
+    run_id: UUID
+    start: float
+
+
 class InferenceJob(BaseModel):
     directory: Path
 
@@ -123,9 +128,9 @@ class ReplayJob(InferenceJob):
 
 
 class ForecastWorker(Protocol):
-    async def prepare(
-        self, clip: bytes, start: float, encoder: EncoderConfig
-    ) -> bytes | str: ...
+
+    async def prepare(self, clip: bytes, start: float | None, encoder: EncoderConfig) -> tuple[bytes, float] | str: ...
+
     async def submit(self, context: bytes, options: ForecastOptions) -> str: ...
     async def result(self, call_id: str) -> bytes | None: ...
     async def cancel(self, call_id: str) -> None: ...
@@ -151,7 +156,8 @@ class ForecastMode(StrEnum):
 class LatentPanel(TypedDict):
     title: str
     grid_size: int
-    video_rgb: list[list[list[int]]]
+    frame_count: int
+    preview_png: str
     action: int | None
     action_source: str
 

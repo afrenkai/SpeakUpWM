@@ -1,6 +1,6 @@
 <section id="results" aria-labelledby="runs-heading"
          {% if runs|selectattr("status", "equalto", "queued")|list %}
-         hx-get="/runs" hx-trigger="every 2s" hx-swap="outerHTML"
+         hx-get="/runs" hx-trigger="every 10s" hx-swap="outerHTML"
          {% endif %}>
   <h2 id="runs-heading">Recent forecasts</h2>
   <button type="button" hx-get="/runs" hx-target="#results" hx-swap="outerHTML">Refresh</button>

@@ -4,7 +4,6 @@ import torch
 from beartype import beartype
 from einops import rearrange
 from flashinfer.prefill import single_prefill_with_kv_cache
-from huggingface_hub import snapshot_download
 from jaxtyping import Float32, UInt8, jaxtyped
 from safetensors.torch import load_file, load_model, save_file
 from sglang_omni.proto.request import StagePayload
@@ -16,6 +15,7 @@ from torchao.quantization import (
     quantize_,
 )
 from backend.comparison import VJepa, forecast_artifact
+from backend.model_cache import forecast_snapshot
 from backend.recorded_turn import RecordedTurn
 from backend.schema import (
     ForecastJob,
@@ -84,11 +84,7 @@ class ForecastStage:
     ) -> None:
         self.device = torch.device("cuda", gpu_id)
         torch.cuda.set_device(self.device)
-        snapshot = snapshot_download(
-            model_path,
-            revision=revision,
-            allow_patterns=["config.json", "model.safetensors"],
-        )
+        snapshot = forecast_snapshot(model_path, revision)
         config = SpeakUpConfig.from_pretrained(snapshot)
         checkpoint_encoder = EncoderConfig.model_validate(config.encoder)
         self.checkpoint_encoder = checkpoint_encoder

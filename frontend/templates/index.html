@@ -46,12 +46,12 @@
 
     <section aria-labelledby="upload-heading">
       <h2 id="upload-heading">Upload a clip</h2>
-      <p>Use at least 3.6 seconds of overlapping audio and video.</p>
+      <p>Use at least 3.6 seconds of overlapping audio and video. Leave Start blank to detect it automatically.</p>
       <form hx-post="/runs" hx-encoding="multipart/form-data" hx-target="#results"
             hx-swap="outerHTML" hx-disabled-elt="find button" hx-indicator="#progress">
         <label>Choose a clip <input type="file" id="clip" name="clip" accept="video/*,.mkv" required></label>
         <div id="forecast-options">
-          <label>Start (s) <input type="number" name="start" min="0" step="any" value="0" required></label>
+          <label>Start (s) <input type="number" id="clip-start" name="start" min="0" step="any" placeholder="Auto"></label>
           <label>Steps <input type="number" name="steps" min="1" max="16" step="1" value="8" required></label>
           <label>Seed <input type="number" name="seed" min="0" step="1" value="0" required></label>
           <button type="submit">Compare forecasts</button>

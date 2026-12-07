@@ -1,15 +1,13 @@
 from pathlib import Path
 from subprocess import DEVNULL, PIPE, CalledProcessError, TimeoutExpired, run
 from beartype import beartype
-from huggingface_hub import hf_hub_download
 from jaxtyping import Float32, UInt8, jaxtyped
 from safetensors.torch import save
 from torch import Tensor
-from backend.schema import HubEncoderConfig
 from configs.schema import EncoderConfig
 from utils.example_read import ClipReader
 
-
+#lol
 class InvalidClip(ValueError):
     pass
 
@@ -50,25 +48,22 @@ def clip_open_error(path: Path) -> str:
     return "The audio or video track could not be decoded. Try re-exporting it as an MP4 with audio."
 
 
-def load_encoder_config(model_path: str, revision: str | None) -> EncoderConfig:
-    config_path = hf_hub_download(model_path, "config.json", revision=revision)
-    return HubEncoderConfig.model_validate_json(Path(config_path).read_text()).encoder
-
-
-def prepare_context(path: Path, start: float, config: EncoderConfig) -> bytes:
-    frames, waveform = read_context(path, start, config)
-    return save({"frames": frames.contiguous(), "waveform": waveform.contiguous()})
+def prepare_context(path: Path, start: float | None, config: EncoderConfig) -> tuple[bytes, float]:
+    frames, waveform, resolved_start = read_context(path, start, config)
+    context = save({"frames": frames.contiguous(), "waveform": waveform.contiguous()})
+    return context, resolved_start
 
 
 @jaxtyped(typechecker=beartype)
 def read_context(
-    path: Path, start: float, config: EncoderConfig
-) -> tuple[UInt8[Tensor, "1 time 3 height width"], Float32[Tensor, "1 4 sample"]]:
+    path: Path, start: float | None, config: EncoderConfig
+) -> tuple[UInt8[Tensor, "1 time 3 height width"], Float32[Tensor, "1 4 sample"], float]:
     try:
         reader = ClipReader(path, config)
     except (RuntimeError, ValueError, IndexError, NotImplementedError) as error:
         raise InvalidClip(clip_open_error(path)) from error
 
+    start = max(0.0, reader.begin) if start is None else start
     context_seconds = config.context_frames / config.video_rate
     if start < reader.begin or start + context_seconds > reader.end:
         raise InvalidClip(
@@ -77,8 +72,9 @@ def read_context(
         )
     try:
         # The existing audio encoder uses one step past the context. Supply silence for that step.
-        return reader.read(start, config.context_frames, silent_steps=1)
+        frames, waveform = reader.read(start, config.context_frames, silent_steps=1)
     except (RuntimeError, ValueError, IndexError, NotImplementedError) as error:
         raise InvalidClip(
             "Unable to decode the requested audio-video window."
         ) from error
+    return frames, waveform, start

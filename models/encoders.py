@@ -24,7 +24,6 @@ class ChannelNormalizer(nn.Module):
 
 
 class LatentNormalization(nn.ModuleDict):
-
     def __init__(self, config: EncoderConfig) -> None:
         channels = config.audio_channels
         phases = config.audio_tokens_per_step
@@ -52,7 +51,6 @@ class LatentNormalization(nn.ModuleDict):
 
 
 class JointEncoder(nn.Module):
-
     def __init__(self, config: EncoderConfig) -> None:
         super().__init__()
         self.config = config

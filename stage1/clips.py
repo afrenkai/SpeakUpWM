@@ -19,7 +19,6 @@ from configs.schema import DatasetConfig, EncoderConfig, PretrainConfig, SourceC
 
 @dataclass(frozen=True)
 class AVExample:
-
     media_path: str
     dataset: str
     audio_path: str | None = None
@@ -54,7 +53,6 @@ def key_examples(name: str, source: SourceConfig, keys: list[str]) -> list[AVExa
 
 
 class ClipDataset(Dataset):
-
     def __init__(self, examples: list[AVExample], config: DatasetConfig, encoder: EncoderConfig) -> None:
         self.config, self.encoder, self.examples = config, encoder, examples
         self.frames = encoder.total_frames
@@ -177,7 +175,6 @@ def plan_segments(durations: NDArray[np.float64], config: DatasetConfig, encoder
     segment_frames = config.segment_frames
     window_frames, stride, rate = encoder.total_frames, config.window_stride, encoder.video_rate
     windows_per_segment = (segment_frames - window_frames) // stride + 1
-    # Reserve one frame interval for decoding the last audio step.
     usable_seconds = (durations - 1 / rate).clip(min=0)
     full_counts = np.floor(usable_seconds * rate / segment_frames).astype(np.int64)
     remaining_frames = usable_seconds * rate - full_counts * segment_frames
@@ -186,7 +183,6 @@ def plan_segments(durations: NDArray[np.float64], config: DatasetConfig, encoder
     first_segment_indices = np.cumsum(full_counts) - full_counts
     local_indices = np.arange(full_counts.sum()) - np.repeat(first_segment_indices, full_counts)
     full_starts = segment_frames / rate * local_indices
-    # Each row stores the recording index, start time in seconds, and valid window count.
     full_segments = np.column_stack(
         (recording_indices, full_starts, np.full(len(recording_indices), windows_per_segment))
     )

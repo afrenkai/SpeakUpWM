@@ -7,6 +7,7 @@ from jaxtyping import Float, Float32, UInt8, jaxtyped
 from torch import Tensor, nn
 from torch.nn import functional
 from torchvision.transforms.functional import normalize
+from backend.model_cache import vjepa_checkpoint
 from backend.schema import ForecastMode, ForecastOptions, TurnBundle
 from stage2.models.real_turn import TurnForecast
 from stage2.models.transition import InspectionPolicy
@@ -34,11 +35,7 @@ class VJepa:
             pretrained=False,
             num_frames=max(64, length),
         )
-        weights = torch.hub.load_state_dict_from_url(
-            "https://dl.fbaipublicfiles.com/vjepa2/vjepa2_1_vitb_dist_vitG_384.pt",
-            map_location="cpu",
-            weights_only=True,
-        )
+        weights = torch.load(vjepa_checkpoint(), map_location="cpu", weights_only=True)
         for module, key in ((encoder, "ema_encoder"), (predictor, "predictor")):
             module.load_state_dict(
                 {
@@ -113,7 +110,6 @@ def visual_action(
     patches = torch.cat((opening, interior.reshape(-1, 1)), dim=-1)[None]
     views = geometry.warp(patches, angles)[0]
     overlap = views[..., -1] > 0.999
-    # Compare each turn to hold over the same visible patches.
     gain = functional.cosine_similarity(
         views[..., :-1], target[None], dim=-1
     ) - functional.cosine_similarity(opening, target, dim=-1)
@@ -147,7 +143,6 @@ def comparison_views(
         observed.flatten(0, 1), observed.new_tensor([0.02, 0.98]), dim=0
     ).unbind()
 
-    # Align V-JEPA colors using corresponding observed patches. Never use future frames for this fit.
     grouped = torch.arange(len(reference) * tubelet, device=context.device).clamp_max(
         len(context) - 1
     )

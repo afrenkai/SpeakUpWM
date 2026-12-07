@@ -1,7 +1,9 @@
 from asyncio import Lock, Semaphore, to_thread
+from base64 import b64encode
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from io import BytesIO
 from math import isqrt, sqrt
 from pathlib import Path
 from secrets import compare_digest, token_urlsafe
@@ -17,6 +19,7 @@ from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from jaxtyping import Float32, TypeCheckError, UInt8, jaxtyped
+from PIL import Image
 from pydantic import ValidationError
 from safetensors import SafetensorError, safe_open
 from starlette.datastructures import UploadFile
@@ -115,9 +118,8 @@ def create_app(
         request: Request, options: Annotated[ForecastOptions, Query()]
     ) -> dict[str, str]:
         account_xid = access.require_write(request)
-        run_id = await queue.submit(
-            account_xid, "Uploaded clip", request.stream(), options
-        )
+        submission = await queue.submit(account_xid, "Uploaded clip", request.stream(), options)
+        run_id = submission.run_id
         return {"run_id": str(run_id), "result": f"/predict/{run_id}"}
 
     @app.get("/predict/{run_id}", response_class=Response)
@@ -414,19 +416,17 @@ def demo_router(
                 clip = form.get("clip")
                 if not isinstance(clip, UploadFile) or not clip.filename:
                     raise HTTPException(422, "Choose an audio-video clip.")
-                options = ForecastOptions.model_validate(
-                    {
-                        field: form[field]
-                        for field in ForecastOptions.model_fields
-                        if field in form
-                    }
-                    | {"compare": True}
-                )
-                await queue.submit(
+                values = {field: form[field] for field in ForecastOptions.model_fields if field in form}
+                auto_start = values.get("start") == ""
+                if auto_start:
+                    del values["start"]
+                options = ForecastOptions.model_validate({**values, "compare": True})
+                submission = await queue.submit(
                     account_xid,
                     Path(clip.filename).name[:200],
                     upload_chunks(clip),
                     options,
+                    auto_start=auto_start,
                 )
         except HTTPException as error:
             return await render_runs(
@@ -442,7 +442,10 @@ def demo_router(
                 message="Check the start time, step count, and seed.",
                 status=422,
             )
-        return await render_runs(request, account_xid, status=202)
+        response = await render_runs(request, account_xid, status=202)
+        if auto_start:
+            response.headers["X-SpeakUp-Start"] = str(submission.start)
+        return response
 
     return router
 
@@ -561,13 +564,32 @@ def latent_panel(
     action: int | None = None,
     action_source: str = "Visual match",
 ) -> LatentPanel:
-    grid_size = isqrt(rgb.shape[1])
-    if grid_size**2 != rgb.shape[1] or grid_size < 1 or action not in (None, -1, 0, 1):
+    steps, patches = rgb.shape[:2]
+    grid_size = isqrt(patches)
+    if (
+        steps < 1
+        or grid_size**2 != patches
+        or grid_size < 1
+        or action not in (None, -1, 0, 1)
+    ):
         raise ValueError("Invalid forecast panel.")
+
+    preview_size = max(48, grid_size)
+    preview = Image.new("RGB", (preview_size, steps * preview_size))
+    for step, colors in enumerate(rgb.reshape(steps, grid_size, grid_size, 3)):
+        frame = Image.fromarray(colors)
+        if preview_size != grid_size:
+            frame = frame.resize((preview_size, preview_size), Image.Resampling.BICUBIC)
+        preview.paste(frame, (0, step * preview_size))
+    with BytesIO() as rendered:
+        preview.save(rendered, format="PNG")
+        preview_png = b64encode(rendered.getbuffer()).decode("ascii")
+
     return {
         "title": title,
         "grid_size": grid_size,
-        "video_rgb": rgb.tolist(),
+        "frame_count": steps,
+        "preview_png": preview_png,
         "action": action,
         "action_source": action_source,
     }
@@ -584,7 +606,7 @@ def summarize_latents(
     if (
         min(steps, audio_features, steps_per_second) < 1
         or audio.shape[-1] % 3
-        or any(len(panel["video_rgb"]) != steps for panel in panels)
+        or any(panel["frame_count"] != steps for panel in panels)
     ):
         raise ValueError("Invalid latent forecast dimensions.")
 

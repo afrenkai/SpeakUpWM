@@ -12,7 +12,7 @@ from diffusers.training_utils import compute_density_for_timestep_sampling
 from einops import rearrange, reduce, repeat
 from torch import Tensor, nn
 from torch.nn import functional
-from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
+from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from torch.utils.checkpoint import checkpoint
 from configs.schema import WorldModelConfig
 
@@ -279,17 +279,33 @@ class FlowPredictor(nn.Module):
     def frame_mask(self, video: Tensor, audio: Tensor) -> Tensor | BlockMask:
         steps, patches = video.shape[1:3]
         tokens = patches + audio.shape[-1] // self.backbone_target_tokens.audio_projection.in_features
-        # Permit attention among all tokens in the same frame and to all earlier frames.
-        frames = repeat(torch.arange(steps, device=video.device), "time -> (time token)", token=tokens)
         if self.backend == "sdpa":
+            frames = repeat(torch.arange(steps, device=video.device), "time -> (time token)", token=tokens)
             return frames[:, None] >= frames[None, :]
-        return create_block_mask(
-            lambda batch, head, query, key: frames[query] >= frames[key],
-            None,
-            None,
-            len(frames),
-            len(frames),
-            device=video.device,
+
+        block_size = 128
+        length = steps * tokens
+        starts = torch.arange(0, length, block_size, device=video.device)
+        ends = starts + block_size - 1
+        first_frame = starts // tokens
+        last_frame = ends.clamp_max(length - 1) // tokens
+        complete_blocks = ends < length
+        # A query can attend to its own frame and earlier frames. Only blocks crossing that boundary need a mask.
+        nonempty = last_frame[:, None] >= first_frame[None, :]
+        full = (first_frame[:, None] >= last_frame[None, :]) & complete_blocks[:, None] & complete_blocks[None, :]
+        partial = nonempty & ~full
+
+        def frame_causal(batch: Tensor, head: Tensor, query: Tensor, key: Tensor) -> Tensor:
+            return query // tokens >= key // tokens
+
+        return BlockMask.from_kv_blocks(
+            partial.sum(dim=-1, dtype=torch.int32)[None, None],
+            partial.int().argsort(dim=-1, descending=True, stable=True).int()[None, None],
+            full.sum(dim=-1, dtype=torch.int32)[None, None],
+            full.int().argsort(dim=-1, descending=True, stable=True).int()[None, None],
+            BLOCK_SIZE=block_size,
+            mask_mod=frame_causal,
+            seq_lengths=(length, length),
         )
 
     def context_tokens(self, video: Tensor, audio: Tensor, controls: Tensor | None) -> tuple[Tensor, Tensor]:

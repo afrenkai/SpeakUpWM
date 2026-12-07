@@ -2,10 +2,10 @@ from json import dumps
 from pathlib import Path
 import torch
 from beartype import beartype
-from huggingface_hub import snapshot_download
 from jaxtyping import Float32, jaxtyped
 from safetensors.torch import load_model, save_file
 from torch import Tensor, nn
+from backend.model_cache import turn_snapshot
 from backend.schema import AmbulanceSample, ReplayMode, TurnBundle
 from configs.schema import EncoderConfig
 from models.encoders import JointEncoder
@@ -13,7 +13,6 @@ from stage2.models.real_turn import SteeringHead, TurnForecast, encode_audio_mod
 
 
 class RecordedTurn:
-
     def __init__(
         self,
         bundle: Path,
@@ -67,19 +66,7 @@ class RecordedTurn:
         device: torch.device,
         checkpoint_encoder: EncoderConfig,
     ) -> "RecordedTurn":
-        path = Path(
-            snapshot_download(
-                AmbulanceSample().bundle_repo,
-                allow_patterns=[
-                    "turn_config.json",
-                    "stereo.safetensors",
-                    "mono.safetensors",
-                    "muted.safetensors",
-                    "yaw-forecast.safetensors",
-                ],
-            )
-        )
-        return cls(path, encoder, normalizer, device, checkpoint_encoder)
+        return cls(turn_snapshot(), encoder, normalizer, device, checkpoint_encoder)
 
     @torch.inference_mode()
     @jaxtyped(typechecker=beartype)

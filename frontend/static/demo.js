@@ -1,12 +1,17 @@
 const clip = document.querySelector("#clip");
+const startInput = document.querySelector("#clip-start");
 const preview = document.querySelector("#preview");
 const forecastOptions = document.querySelector("#forecast-options");
 const demoButtons = document.querySelectorAll("[data-demo-src]");
+const submittedUploadUrls = new WeakMap();
 let uploadUrl = null;
+let startWasDetected = false;
 
 function releaseUploadPreview() {
   if (uploadUrl) URL.revokeObjectURL(uploadUrl);
   uploadUrl = null;
+  if (startWasDetected) startInput.value = "";
+  startWasDetected = false;
 }
 
 function selectDemo(selected) {
@@ -48,10 +53,32 @@ function showUploadPreview() {
 clip.addEventListener("change", showUploadPreview);
 if (clip.files.length) showUploadPreview();
 
+startInput.addEventListener("input", () => {
+  startWasDetected = false;
+});
+
+clip.form.addEventListener("htmx:beforeRequest", ({detail}) => {
+  submittedUploadUrls.set(detail.xhr, uploadUrl);
+});
+
 document.body.addEventListener("htmx:beforeSwap", ({detail}) => {
   if (detail.target?.id === "results" && detail.xhr.getResponseHeader("Content-Type")?.startsWith("text/html")) {
     detail.shouldSwap = true;
+    const detectedStart = detail.xhr.getResponseHeader("X-SpeakUp-Start");
+    if (
+      detectedStart !== null &&
+      uploadUrl &&
+      submittedUploadUrls.get(detail.xhr) === uploadUrl &&
+      startInput.value === ""
+    ) {
+      startInput.value = detectedStart;
+      startWasDetected = true;
+    }
   }
+});
+
+document.body.addEventListener("htmx:beforeRequest", (event) => {
+  if (event.detail.elt.id === "results" && document.hidden) event.preventDefault();
 });
 
 document.body.addEventListener("htmx:responseError", ({detail}) => {

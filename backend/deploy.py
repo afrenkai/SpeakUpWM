@@ -173,25 +173,30 @@ model_environment = {
         "SPEAKUP_PRECISION",
         "SPEAKUP_IMAGE_SIZE",
         "SPEAKUP_POLICY_PATH",
+        "HF_HUB_OFFLINE",
     )
     if name in os.environ
 }
-cpu_image = cpu_image_for(project, model_environment)
+cpu_image = cpu_image_for(project, {**model_environment, "HF_HOME": f"{settings.cache_path}/huggingface"})
 gpu_image = gpu_image_for(project, settings, model_environment)
 
 with cpu_image.imports():
     from fastapi import FastAPI
     from backend.ambulance_media import prepare_ambulance_observation
-    from backend.media import InvalidClip, load_encoder_config, prepare_context
+    from backend.media import InvalidClip, prepare_context
+    from backend.model_cache import load_encoder_config
     from backend.runs import AmbulanceReplay
     from backend.server import create_app
 
 with gpu_image.imports():
     from sglang_omni.config import FactoryArgs, PipelineConfig, StageConfig
     from sglang_omni.pipeline.mp_runner import MultiProcessPipelineRunner
+    from backend.model_cache import forecast_snapshot, read_encoder_config, turn_snapshot, vjepa_checkpoint
+    from models.encoders import JointEncoder
 
 app = modal.App("SpeakUp")
 gpu_app = modal.App("SpeakUp-GPU")
+cache_app = modal.App("SpeakUp-Cache")
 cache = modal.Volume.from_name(
     settings.cache_volume, environment_name="main", create_if_missing=True
 )
@@ -275,6 +280,27 @@ class ForecastGPU:
 app.include(gpu_app)
 
 
+@cache_app.function(
+    image=gpu_image,
+    cpu=4,
+    memory=8192,
+    timeout=1800,
+    max_containers=1,
+    volumes={str(settings.cache_path): cache},
+    secrets=[huggingface],
+    include_source=False,
+)
+def warm_cache() -> None:
+    runtime = DeploymentSettings.from_environment()
+    snapshot = forecast_snapshot(runtime.model_path, runtime.model_revision)
+    encoder = read_encoder_config(snapshot / "config.json")
+    JointEncoder(encoder)
+    if runtime.model_path == TurnBundle().base_model:
+        turn_snapshot()
+    vjepa_checkpoint()
+    cache.commit()
+
+
 @app.function(
     image=cpu_image,
     cpu=2,
@@ -287,18 +313,17 @@ app.include(gpu_app)
     include_source=False,
     _experimental_restrict_output=True,
 )
-def decode_clip(
-    payload: bytes, start: float, encoder_json: str
-) -> Iterator[bytes | str]:
+def decode_clip(payload: bytes, start: float | None, encoder_json: str) -> Iterator[bytes | float | str]:
     encoder = EncoderConfig.model_validate_json(encoder_json)
     with TemporaryDirectory(prefix="speakup-decode-") as directory:
         path = Path(directory) / "clip"
         path.write_bytes(payload)
         try:
-            prepared = prepare_context(path, start, encoder)
+            prepared, resolved_start = prepare_context(path, start, encoder)
         except InvalidClip as error:
             yield str(error)
             return
+    yield resolved_start
     chunk_bytes = 512 * 1024
     for offset in range(0, len(prepared), chunk_bytes):
         yield prepared[offset : offset + chunk_bytes]
@@ -308,19 +333,22 @@ class ModalForecastWorker:
     def __init__(self) -> None:
         self.gpu = ForecastGPU()
 
-    async def prepare(
-        self, clip: bytes, start: float, encoder: EncoderConfig
-    ) -> bytes | str:
+    async def prepare(self, clip: bytes, start: float | None, encoder: EncoderConfig) -> tuple[bytes, float] | str:
         prepared = bytearray()
+        resolved_start: float | None = None
         async for chunk in decode_clip.remote_gen.aio(
             clip, start, encoder.model_dump_json()
         ):
             if isinstance(chunk, str):
                 return chunk
+            if isinstance(chunk, float):
+                resolved_start = chunk
+                continue
             if len(prepared) + len(chunk) > settings.max_clip_bytes:
                 raise ValueError("Prepared clip exceeds the transfer limit.")
             prepared.extend(chunk)
-        return bytes(prepared)
+        assert resolved_start is not None
+        return bytes(prepared), resolved_start
 
     async def submit(self, context: bytes, options: ForecastOptions) -> str:
         call = await self.gpu.generate.spawn.aio(context, options.model_dump())
@@ -361,7 +389,7 @@ class ModalForecastWorker:
     memory=4096,
     max_containers=1,
     startup_timeout=120,
-    volumes={str(settings.data_path): data},
+    volumes={str(settings.data_path): data, str(settings.cache_path): cache},
     secrets=[
         huggingface,
         modal.Secret.from_name(
