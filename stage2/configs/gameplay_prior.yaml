@@ -1,0 +1,9 @@
+width: 192
+components: 6
+epochs: 24
+batch: 64
+learning_rate: 0.0003
+audio_dropout: 0.25
+camera_quantile: 0.999
+minimum_scale: 0.035
+proposals: 15

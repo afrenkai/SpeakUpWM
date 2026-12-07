@@ -1,0 +1,12 @@
+seed: 67
+visual_features: 128
+audio_features: 64
+width: 256
+layers: 2
+epochs: 24
+episode_batch: 48
+encoding_batch: 24
+learning_rate: 0.0003
+observation_size: 224
+sample_rate: 16000
+episode_steps: 96

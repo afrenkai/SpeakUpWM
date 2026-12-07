@@ -1,0 +1,38 @@
+data:
+  forecast_steps: 8
+  turn_steps: 4
+  training_turn_degrees: [22, 60]
+  evaluation_turn_degrees: 48
+  field_of_view_degrees: 76
+  cases_per_recording: {train: 3, validation: 1, test: 2}
+  game_clips_per_stratum: {train: 168, validation: 15, test: 24}
+  game_hold_degrees: 5
+  game_turn_degrees: 15
+  held_out_game_match: "2391807"
+fit:
+  checkpoint: ${oc.env:SPEAKUP_ROOT}/stage1/mot_large/checkpoint-70000
+  output: ${oc.env:SPEAKUP_STAGE2}/fit
+  caches:
+    - ${oc.env:SPEAKUP_STAGE2}/cache/game-train
+    - ${oc.env:SPEAKUP_STAGE2}/cache/panorama-train
+  validation_caches:
+    - ${oc.env:SPEAKUP_STAGE2}/cache/game-validation
+    - ${oc.env:SPEAKUP_STAGE2}/cache/panorama-validation
+  recorded_controls:
+    buttons: 0
+    axis_scales: [2.816]
+  adapter_only: true
+  context_audio_dropout: 0.5
+  learning_rate: 0.001
+  video_projection_learning_rate: 0.00008
+  max_steps: 256
+  checkpoint_steps: 128
+  batch_size: 2
+  accumulation_steps: 2
+  workers: 0
+  seed: 67
+evaluation:
+  euler_steps: 1
+  fit_width: 128
+  move_cost: 0.05
+  bootstrap_draws: 1500

@@ -1,12 +1,53 @@
+from pathlib import Path
 import timm
 import torch
+from beartype import beartype
 from einops import rearrange, reduce, repeat
+from jaxtyping import Float, jaxtyped
+from safetensors import safe_open
 from torch import Tensor, nn
 from torch.nn import functional
 from torchaudio.functional import melscale_fbanks, resample
 from torchaudio.transforms import AmplitudeToDB, MelSpectrogram
 from transformers import AutoFeatureExtractor, AutoModel
-from configs.schema import EncoderConfig
+from configs.schema import EncoderConfig, PretrainConfig
+
+
+class ChannelNormalizer(nn.Module):
+    def __init__(self, dimension: int) -> None:
+        super().__init__()
+        self.register_buffer("mean", torch.zeros(dimension))
+        self.register_buffer("standard_deviation", torch.ones(dimension))
+
+    def forward(self, latents: Tensor) -> Tensor:
+        return (latents - self.mean) / self.standard_deviation
+
+
+class LatentNormalization(nn.ModuleDict):
+    def __init__(self, config: EncoderConfig) -> None:
+        channels = config.audio_channels
+        phases = config.audio_tokens_per_step
+        super().__init__(
+            {
+                "video": ChannelNormalizer(config.video_dimension),
+                "audio": ChannelNormalizer(config.audio_dimension * channels * phases),
+            }
+        )
+        self.channels = channels
+        self.phases = phases
+
+    def load_statistics(self, checkpoint: Path) -> None:
+        with safe_open(checkpoint / "model.safetensors", framework="pt") as weights:
+            self.load_state_dict({name: weights.get_tensor(f"normalizer.{name}") for name in self.state_dict()})
+
+    def normalize_audio(self, packed: Tensor) -> Tensor:
+        return reduce(
+            self.audio(packed.float()),
+            "... (channel phase feature) -> ... (channel feature)",
+            "mean",
+            channel=self.channels,
+            phase=self.phases,
+        )
 
 
 class JointEncoder(nn.Module):
@@ -96,6 +137,7 @@ class JointEncoder(nn.Module):
                     "(batch channel) frequency time -> batch channel time frequency",
                     batch=waveform.shape[0],
                 )
+
                 cross = spectrum[:, 1] * spectrum[:, 0].conj()
                 correlation = torch.fft.irfft(cross / cross.abs().clamp_min(1e-8), n=self.frame_samples, dim=-1)
                 lag = self.lag_limit
@@ -135,3 +177,45 @@ class JointEncoder(nn.Module):
             return rearrange(
                 channels, "batch channel feature (time phase) -> batch time (channel phase feature)", phase=tokens
             )
+
+    @torch.no_grad()
+    @jaxtyped(typechecker=beartype)
+    def encode_stereo_context(self, stereo: Float[Tensor, "batch 2 samples"]) -> Float[Tensor, "batch steps features"]:
+        config = self.config
+        step_samples = config.sample_rate // config.video_rate
+        context_end = config.context_frames * step_samples
+        samples = stereo.shape[-1]
+        assert step_samples <= samples <= context_end, "Stereo audio must fit within the encoder context."
+        waveform = stereo.new_zeros((len(stereo), 4, context_end + step_samples))
+        waveform[:, :2, context_end - samples : context_end] = stereo
+        with torch.autocast(stereo.device.type, dtype=torch.bfloat16, enabled=stereo.device.type == "cuda"):
+            encoded = self.encode_audio(waveform)
+        return encoded[:, config.context_frames - samples // step_samples : config.context_frames]
+
+
+def read_encoders(checkpoint: Path, device: torch.device) -> tuple[JointEncoder, LatentNormalization]:
+    config = PretrainConfig.from_checkpoint(checkpoint).encoder
+    encoder = JointEncoder(config).to(device).eval()
+    normalizers = LatentNormalization(config)
+    normalizers.load_statistics(checkpoint)
+    return encoder, normalizers.to(device)
+
+
+@torch.no_grad()
+@jaxtyped(typechecker=beartype)
+def encode_cues(
+    cues: Float[Tensor, "batch 2 samples"],
+    encoder: JointEncoder,
+    normalizers: nn.ModuleDict,
+    sample_rate: int = 24000,
+) -> Float[Tensor, "batch channels features"]:
+    config = encoder.config
+    signal = resample(cues.contiguous(), sample_rate, config.sample_rate)
+    normalized = normalizers.audio(encoder.encode_stereo_context(signal).float())
+    return reduce(
+        normalized,
+        "batch time (ears phase feature) -> batch ears feature",
+        "mean",
+        ears=config.audio_channels,
+        phase=config.audio_tokens_per_step,
+    )

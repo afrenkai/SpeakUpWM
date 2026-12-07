@@ -1,0 +1,8 @@
+inherit: [opencs2.yaml]
+adapter_only: true
+context_audio_dropout: 0.5
+# The new control projection starts at zero. Give it its own learning rate.
+learning_rate: 0.001
+max_steps: 256
+accumulation_steps: 1
+workers: 0

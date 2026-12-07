@@ -1,0 +1,7 @@
+inherit: [stage2_scale.yaml]
+
+data:
+  source_clips:
+    opencs2: 2400
+    opencs2-validation: 96
+    opencs2-test: 144

@@ -8,5 +8,5 @@
 #SBATCH --output=%x_%j.log
 set -e
 export SPEAKUP_EXTRA=cpu
-source slurm/environment.sh
-uv run --extra cpu python -m data.durations configs/pretrain/stage1.yaml "$SPEAKUP_ROOT/durations" --split train --workers 28
+source slurm/environment.sh dotenv
+uv run --extra cpu -m stage1.clips stage1/configs/pretrain.yaml "$SPEAKUP_ROOT/durations" --split train --workers 28

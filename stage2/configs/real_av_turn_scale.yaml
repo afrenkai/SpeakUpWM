@@ -1,0 +1,6 @@
+inherit: [real_av_turn.yaml]
+recordings: [156, 24, 32]
+training_windows_per_recording: 24
+sphere_training_windows: 6
+epochs: 60
+patience: 8

@@ -1,0 +1,25 @@
+inherit: [transition_camera.yaml]
+
+fit:
+  recorded_controls:
+    buttons: 0
+    axis_scales: [2.816, 2.816, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    validity_flag: true
+  caches:
+    - ${oc.env:SPEAKUP_AC}/cache/opencs2-0
+    - ${oc.env:SPEAKUP_AC}/cache/opencs2-1
+    - ${oc.env:SPEAKUP_AC}/cache/opencs2-2
+    - ${oc.env:SPEAKUP_AC}/cache/opencs2-3
+    - ${oc.env:SPEAKUP_AC}/cache/opencs2-4
+    - ${oc.env:SPEAKUP_AC}/cache/opencs2-5
+    - ${oc.env:SPEAKUP_STAGE2}/cache/sphere360-0
+    - ${oc.env:SPEAKUP_STAGE2}/cache/sphere360-1
+    - ${oc.env:SPEAKUP_STAGE2}/cache/panorama-train-0
+    - ${oc.env:SPEAKUP_STAGE2}/cache/panorama-train-1
+    - ${oc.env:SPEAKUP_STAGE2}/cache/panorama-train-2
+observational_caches: []
+
+transition:
+  expand_control_projection: true
+  keep_video_projection: true
+  learning_rate: 0.00012

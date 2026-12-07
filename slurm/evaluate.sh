@@ -9,5 +9,5 @@
 #SBATCH -C "H100|H200|A100-80G|RTX6000B"
 #SBATCH --output=%x_%j.log
 set -e
-source slurm/environment.sh
-uv run --extra "$SPEAKUP_EXTRA" python -m "evals.$MODULE" $ARGUMENTS
+source slurm/environment.sh dotenv
+uv run --extra "$SPEAKUP_EXTRA" -m "stage2.evals.$MODULE" $ARGUMENTS

@@ -1,0 +1,9 @@
+hidden: 96
+batch_size: 96
+cache_batch: 4
+steps: 500
+workers: 2
+learning_rate: 0.0003
+entropy_weight: 0.025
+epsilon: 0.1
+temperature: 1.0
