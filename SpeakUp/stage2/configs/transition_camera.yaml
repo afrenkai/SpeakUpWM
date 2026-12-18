@@ -1,0 +1,19 @@
+inherit: [transition.yaml]
+
+data:
+  source_clips: {opencs2: 4000}
+fit:
+  sources: [opencs2, sphere360, panorama-train]
+  observational_sources: [fairplay, greatest_hits]
+
+transition:
+  warm_start: ${oc.env:SPEAKUP_AC_WARM_START}/fit/transition.safetensors
+  single_batch: 8
+  paired_batch: 3
+  learning_rate: 0.00018
+  paired_sources: [panorama-train, sphere360]
+  model:
+    camera:
+      field_of_view: ${data.field_of_view_degrees}
+      overlap_residual: 0.35
+      uncovered_residual: 1.5

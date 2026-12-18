@@ -11,7 +11,7 @@ set -euo pipefail
 runtime=slurm/environment.sh
 [[ -f "$runtime" ]] || runtime="$(dirname -- "${BASH_SOURCE[0]}")/environment.sh"
 source "$runtime" offline cuda ffmpeg git
-module_name=${SPEAKUP_TRAIN_MODULE:-stage2.finetune}
+module_name=${SPEAKUP_TRAIN_MODULE:-SpeakUp.stage2.finetune}
 nodes=${SLURM_NNODES:-1}
 gpus=${SLURM_GPUS_ON_NODE:-1}
 if (( nodes > 1 )); then

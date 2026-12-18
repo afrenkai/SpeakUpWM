@@ -17,5 +17,5 @@ vizdoom-crash.log
 logs/
 .vscode/
 *.mp4
-/backend/replay_assets/
+/Demo/backend/replay_assets/
 docs/*
