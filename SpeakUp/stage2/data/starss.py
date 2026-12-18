@@ -3,7 +3,12 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 import numpy as np
-from SpeakUp.stage2.data.panoramic_turn import TurnWindow
+
+
+@dataclass(frozen=True)
+class TurnWindow:
+    cutoff: float
+    heading: float
 
 
 @dataclass(frozen=True)
@@ -89,6 +94,9 @@ def starss_windows(
             if len(row) >= 5:
                 frame, event, identity, azimuth, elevation = row[:5]
                 points[int(frame)].append((int(event), int(identity), -float(azimuth), float(elevation)))
+    turn_ticks = round(turn_seconds * 10)
+    if not np.isclose(turn_ticks, turn_seconds * 10):
+        raise ValueError("The turn endpoint must align with a STARSS23 annotation tick.")
     anchors = []
     for frame, events in points.items():
         if len(events) != 1 or not earliest <= frame / 10 < latest:
@@ -96,35 +104,24 @@ def starss_windows(
         event, identity, bearing, altitude = events[0]
         if abs(altitude) > 25:
             continue
-        neighborhood = (points.get(tick, []) for tick in range(frame - 4, frame + round(turn_seconds * 10) + 1))
+        neighborhood = (points.get(tick, []) for tick in range(frame - 4, frame + turn_ticks + 1))
         if all(
             len(current) == 1 and current[0][:2] == (event, identity) and abs(angle(current[0][2] - bearing)) <= 15
             for current in neighborhood
         ):
-            anchors.append((frame, event, bearing))
+            anchors.append((frame, bearing))
     random.shuffle(anchors)
-    cuts: list[tuple[int, int, float]] = []
+    cuts: list[tuple[int, float]] = []
     for anchor in anchors:
         if all(abs(anchor[0] - other[0]) >= 10 * spacing for other in cuts):
             cuts.append(anchor)
         if len(cuts) == budget:
             break
     windows = []
-    for frame, event, bearing in sorted(cuts):
+    for frame, bearing in sorted(cuts):
         offsets = (-random.uniform(51, 76), random.uniform(-17, 17), random.uniform(51, 76))
         if recording.split != "test":
             offsets = (random.choice(offsets),)
         for offset in offsets:
-            windows.append(
-                TurnWindow(
-                    "starss23",
-                    recording.split,
-                    recording.metadata.stem,
-                    recording.group,
-                    frame / 10,
-                    angle(bearing - float(offset)),
-                    bearing,
-                    event,
-                )
-            )
+            windows.append(TurnWindow(frame / 10, angle(bearing - float(offset))))
     return windows

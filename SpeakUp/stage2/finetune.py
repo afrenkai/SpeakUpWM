@@ -12,9 +12,7 @@ from SpeakUp.configs.loading import load_run_settings
 from SpeakUp.configs.schema import PretrainConfig
 from SpeakUp.models.speakup import SpeakUp
 from SpeakUp.stage2.configs.schema import FineTuneConfig, StageTwoConfig
-from SpeakUp.stage2.data.latents import encode_latents
 from SpeakUp.stage2.data.sources import StageTwoSource
-from SpeakUp.utils.hub import load_control_model
 
 
 def flatten_branches(rows: list[dict[str, Tensor]]) -> dict[str, Tensor]:
@@ -32,8 +30,8 @@ class StreamingTrainer(Trainer):
         num_items_in_batch: Tensor | int | None = None,
     ) -> Tensor | tuple[Tensor, dict[str, Tensor]]:
         with torch.no_grad():
-            video, audio = encode_latents(inputs["frames"], inputs["waveform"], self.model.encoder)
-            video, audio = self.model.normalize(video, audio)
+            video, audio = self.model.encoder.encode_latents(inputs["frames"], inputs["waveform"])
+            video, audio = self.model.normalizer(video, audio)
             if model.training and self.context_audio_dropout:
                 keep = torch.rand(audio.shape[0], 1, 1, device=audio.device) >= self.context_audio_dropout
                 audio[:, : self.model.context_steps] *= keep
@@ -122,7 +120,8 @@ def train_adapter(
     )
     updated = original.model_copy(update={"model": model_config, "objective": objective})
     torch.manual_seed(settings.seed)
-    model = load_control_model(settings.checkpoint, updated)
+    model = SpeakUp.from_config(updated)
+    model.load_control_base(settings.checkpoint)
     optimizer = configure_adapter(model, settings, arguments)
     model.predictor.activation_checkpointing = True
     primary = arguments.process_index == 0

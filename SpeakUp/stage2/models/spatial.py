@@ -1,120 +1,79 @@
-from math import isqrt
-from typing import NamedTuple
+from math import isqrt, radians, tan
 import torch
 from beartype import beartype
-from einops import einsum, rearrange
-from jaxtyping import Bool, Float, jaxtyped
-from torch import Tensor, nn
+from einops import rearrange
+from jaxtyping import Float, Shaped, jaxtyped
+from torch import Tensor
 from torch.nn import functional
-from torch.nn.functional import adaptive_avg_pool2d, interpolate
 
 
 @jaxtyped(typechecker=beartype)
-def pool_grid(video: Float[Tensor, "*batch patch feature"], grid: int) -> Float[Tensor, "*batch pooled_patch feature"]:
+def resize_grid(
+    video: Float[Tensor, "*batch patch feature"], grid: int, mode: str = "area"
+) -> Float[Tensor, "*batch resized_patch feature"]:
     side = isqrt(video.shape[-2])
-    if side * side != video.shape[-2]:
-        raise ValueError("Expected a square patch grid.")
-    width = video.shape[-1]
-    pixels = video.reshape(-1, side, side, width).movedim(-1, 1)
-    pooled = adaptive_avg_pool2d(pixels, (grid, grid))
-    output_shape = video.shape[:-2] + (grid * grid, width)
-    return pooled.flatten(-2).transpose(-1, -2).reshape(output_shape)
+    images = rearrange(video, "... (row col) feature -> (...) feature row col", row=side, col=side)
+    resized = functional.interpolate(images, size=grid, mode=mode)
+    return resized.flatten(2).transpose(1, 2).reshape(*video.shape[:-2], grid**2, video.shape[-1])
 
 
-def lift_residual(residual: Tensor, grid: int, side: int, mode: str) -> Tensor:
-    coarse = rearrange(residual, "batch time (row col) feature -> (batch time) feature row col", row=grid)
-    dense = interpolate(coarse, size=(side, side), mode=mode)
-    return rearrange(dense, "(batch time) feature row col -> batch time (row col) feature", batch=residual.shape[0])
-
-
-class ProjectedView(NamedTuple):
-    patches: Float[Tensor, "batch time patch feature"]
-    overlap: Bool[Tensor, "batch time patch 1"]
-
-
-def angular_distance(first: Tensor, second: Tensor) -> Tensor:
-    return ((first - second + 180.0).remainder(360.0) - 180.0).abs()
+@jaxtyped(typechecker=beartype)
+def pairwise_mae(
+    predicted: Float[Tensor, "*batch prediction patch feature"],
+    observed: Float[Tensor, "*batch target patch feature"],
+) -> Float[Tensor, "*batch prediction target"]:
+    x, y = (values.float().flatten(-2) for values in (predicted, observed))
+    return torch.cdist(x, y, p=1) / x.shape[-1]
 
 
 def camera_rays(rows: int, columns: int) -> Tensor:
-    vertical, horizontal = torch.meshgrid(
-        (torch.arange(rows) + 0.5) * (2 / rows) - 1,
-        (torch.arange(columns) + 0.5) * (2 / columns) - 1,
-        indexing="ij",
-    )
-    return torch.stack((horizontal, vertical), dim=-1)
+    identity = torch.eye(2, 3)[None]
+    return functional.affine_grid(identity, (1, 1, rows, columns), align_corners=False)[0]
 
 
 @jaxtyped(typechecker=beartype)
-def camera_angles(controls: Float[Tensor, "batch time axis"]) -> Float[Tensor, "batch time 2"]:
-    return (controls[..., 1:3].float() * controls[..., :1]).cumsum(dim=1)
+def perspective(
+    images: Shaped[Tensor, "batch channel height width"],
+    headings: Float[Tensor, "batch"],  # noqa: F821
+    size: int,
+    field_of_view: float,
+) -> Float[Tensor, "batch channel size size"]:
+    x, y = (camera_rays(size, size).to(images.device) * tan(radians(field_of_view) / 2)).unbind(-1)
+    yaw = headings.to(x).deg2rad()[:, None, None]
+    longitude = (x.atan() + yaw) / torch.pi
+    latitude = 2 * torch.atan2(y, (1 + x.square()).sqrt()) / torch.pi
+    width = images.shape[-1]
+    padded = functional.pad(images.float(), (1, 1, 0, 0), mode="circular")
+    azimuth = ((longitude + 1) % 2 - 1) * width / (width + 2)
+    grid = torch.stack((azimuth, latitude.expand_as(azimuth)), dim=-1)
+    return functional.grid_sample(padded, grid, padding_mode="border", align_corners=False)
 
 
 @jaxtyped(typechecker=beartype)
-def project_camera(
-    video: Float[Tensor, "batch patch feature"],
-    angles: Float[Tensor, "batch time 2"],
-    rays: Float[Tensor, "rows columns 2"],
-    extent: float,
-) -> ProjectedView:
-    rows, columns = rays.shape[:2]
-    sample_rays = rays.to(device=video.device, dtype=torch.float32)
-    direction = angles.float().deg2rad()[..., None, None, :]
-    right, down = direction.unbind(dim=-1)
-    vertical_extent = extent * rows / columns
-    x = sample_rays[..., 0] * extent
-    y = sample_rays[..., 1] * vertical_extent
-    pitched_y = y * down.cos() + down.sin()
-    pitched_z = down.cos() - y * down.sin()
-    source_x = x * right.cos() + pitched_z * right.sin()
-    depth = pitched_z * right.cos() - x * right.sin()
-    safe_depth = depth.clamp_min(1e-4)
-    sample_grid = torch.stack((source_x / (extent * safe_depth), pitched_y / (vertical_extent * safe_depth)), dim=-1)
-    overlap = (depth > 0) & (sample_grid.abs() <= 1).all(dim=-1)
-    source = rearrange(video, "b (h w) f -> b f h w", h=rows)
-    frames = angles.shape[1]
-    source = rearrange(source[:, None].expand(-1, frames, -1, -1, -1), "b t f h w -> (b t) f h w")
-    samples = functional.grid_sample(
-        source.float(),
-        rearrange(sample_grid, "b t h w xy -> (b t) h w xy"),
-        padding_mode="border",
-        align_corners=False,
-    )
-    return ProjectedView(
-        rearrange(samples.to(video), "(b t) f h w -> b t (h w) f", t=frames),
-        rearrange(overlap, "b t h w -> b t (h w) 1"),
-    )
+def rotate_foa(
+    waveform: Float[Tensor, "batch 4 samples"], headings: Float[Tensor, "batch"]  # noqa: F821
+) -> Float[Tensor, "batch 4 samples"]:
+    omni, left, up, front = waveform.unbind(dim=1)
+    yaw = headings.to(waveform).deg2rad()[:, None]
+    sine, cosine = yaw.sin(), yaw.cos()
+    lateral = left * cosine + front * sine
+    forward = front * cosine - left * sine
+    return torch.stack((omni + lateral, omni - lateral, up, forward), dim=1)
 
 
-class CameraRotation(nn.Module):
-    def __init__(self, grid: int, extent: float) -> None:
-        super().__init__()
-        self.extent = extent
-        self.register_buffer("rays", camera_rays(grid, grid), persistent=False)
-
-    def forward(self, opening: Tensor, controls: Tensor) -> ProjectedView:
-        return project_camera(opening, camera_angles(controls), self.rays, self.extent)
-
-
-class InverseCamera(nn.Module):
-
-    def __init__(self, grid: int, width: int) -> None:
-        super().__init__()
-        self.grid = grid
-        self.readout = nn.Sequential(nn.LayerNorm(grid**2), nn.Linear(grid**2, width), nn.GELU(), nn.Linear(width, 1))
-
-    @jaxtyped(typechecker=beartype)
-    def correspondences(
-        self, opening: Float[Tensor, "batch patch feature"], ending: Float[Tensor, "batch patch feature"]
-    ) -> Float[Tensor, "batch correspondence"]:
-        # Average same-row matches. Keep the source and target columns in order to retain the turn direction.
-        source = rearrange(functional.normalize(opening.float(), dim=-1), "b (r c) f -> b r c f", r=self.grid)
-        target = rearrange(functional.normalize(ending.float(), dim=-1), "b (r c) f -> b r c f", r=self.grid)
-        matches = einsum(source, target, "batch row source feature, batch row target feature -> batch source target")
-        return matches.flatten(1) / self.grid
-
-    @jaxtyped(typechecker=beartype)
-    def forward(
-        self, opening: Float[Tensor, "batch patch feature"], ending: Float[Tensor, "batch patch feature"]
-    ) -> Float[Tensor, "batch"]:  # noqa: F821
-        return self.readout(self.correspondences(opening, ending)).squeeze(-1)
+@jaxtyped(typechecker=beartype)
+def yaw_views(
+    patches: Float[Tensor, "patch feature"],
+    headings: Float[Tensor, "view"],  # noqa: F821
+    field_of_view: float,
+) -> Float[Tensor, "view patch feature"]:
+    side = isqrt(len(patches))
+    extent = tan(radians(field_of_view) / 2)
+    horizontal, vertical = camera_rays(side, side).to(patches.device).unbind(-1)
+    yaw = headings.to(horizontal).deg2rad()[:, None, None]
+    depth = yaw.cos() - horizontal * extent * yaw.sin()
+    rotated = horizontal * yaw.cos() + yaw.sin() / extent
+    grid = torch.stack((rotated, vertical.expand_as(rotated)), dim=-1) / depth.clamp_min(1e-4)[..., None]
+    source = rearrange(patches.float(), "(row col) feature -> 1 feature row col", row=side)
+    samples = functional.grid_sample(source, grid.flatten(1, 2)[None], padding_mode="border", align_corners=False)
+    return rearrange(samples.to(patches), "1 feature view patch -> view patch feature")

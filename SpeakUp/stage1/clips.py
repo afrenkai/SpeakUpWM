@@ -5,7 +5,6 @@ from pathlib import Path
 import fsspec
 import numpy as np
 import pandas
-import pyarrow.parquet
 import torch
 from fsspec.utils import read_block
 from numpy.typing import NDArray
@@ -34,8 +33,7 @@ def read_shard_span(path: str, offset: int, length: int) -> bytes:
 def key_examples(name: str, source: SourceConfig, keys: list[str]) -> list[AVExample]:
     if source.samples is not None:
         columns = ["media_id", "shard_path", "mp4_offset", "mp4_size"]
-        with fsspec.open(source.samples, "rb") as handle:
-            table = pyarrow.parquet.read_table(handle, columns=columns).to_pandas().set_index("media_id")
+        table = pandas.read_parquet(source.samples, columns=columns).set_index("media_id")
         return [
             AVExample(f"{source.root}/{row.shard_path}", name, media_span=(row.mp4_offset, row.mp4_size))
             for row in table.loc[keys].itertuples()
@@ -88,7 +86,7 @@ class ClipDataset(Dataset):
     ) -> dict[str, Tensor] | None:
         frames, rate = frames or self.frames, self.encoder.video_rate
         duration, margin = frames / rate, 1 / rate
-        samples = round(duration * self.encoder.sample_rate)
+        samples = frames * self.encoder.samples_per_frame
         try:
             video, audio, begin, end = self.open(example)
             if end - begin < duration + margin:
@@ -99,7 +97,6 @@ class ClipDataset(Dataset):
                 start = begin + start
             if start < begin or start + duration + margin > end:
                 return None
-            # Match each audio step to the video frame at the end of that step.
             pixels = video.get_frames_played_at(seconds=[start + (frame + 1) / rate for frame in range(frames)]).data
             waveform = audio.get_samples_played_in_range(
                 start_seconds=start, stop_seconds=start + duration + margin
@@ -110,15 +107,13 @@ class ClipDataset(Dataset):
             return None
         waveform = waveform[:, :samples]
         if waveform.shape[0] == 4:
-            # Form the left and right inputs from the omni and lateral components.
             omni, left, up, front = waveform
             waveform = torch.stack((omni + left, omni - left, up, front))
         else:
-            waveform = torch.cat((waveform, waveform.new_zeros(2, samples)))
+            waveform = torch.nn.functional.pad(waveform, (0, 0, 0, 2))
         if float(torch.rand(1, generator=generator)) < self.config.mirror_probability:
             pixels = pixels.flip(-1)
-            channel_order = [1, 0] + list(range(2, len(waveform)))
-            waveform = waveform[channel_order]
+            waveform = waveform[[1, 0, 2, 3]]
         return {"frames": pixels, "waveform": waveform}
 
     def duration(self, example: AVExample) -> float:
@@ -142,7 +137,6 @@ class ClipDataset(Dataset):
 
 
 class TrainingSegmentDataset(ClipDataset):
-
     def __init__(
         self, examples: list[AVExample], segments: np.ndarray, config: DatasetConfig, encoder: EncoderConfig
     ) -> None:
@@ -159,12 +153,11 @@ class TrainingSegmentDataset(ClipDataset):
             frames = self.encoder.total_frames + self.config.window_stride * (int(windows) - 1)
             sample = self.sample(self.examples[int(example_index)], generator, float(start), frames, anchored=True)
             if sample is not None:
-                # Pad short tail segments for batching. The window count excludes the padding.
                 missing = self.frames - sample["frames"].shape[0]
                 return sample | {
                     "frames": torch.cat((sample["frames"], sample["frames"][-1:].expand(missing, -1, -1, -1))),
                     "waveform": torch.nn.functional.pad(
-                        sample["waveform"], (0, missing * self.encoder.sample_rate // self.encoder.video_rate)
+                        sample["waveform"], (0, missing * self.encoder.samples_per_frame)
                     ),
                     "windows": torch.tensor(int(windows)),
                 }
@@ -174,14 +167,14 @@ class TrainingSegmentDataset(ClipDataset):
 def plan_segments(durations: NDArray[np.float64], config: DatasetConfig, encoder: EncoderConfig) -> NDArray[np.float64]:
     segment_frames = config.segment_frames
     window_frames, stride, rate = encoder.total_frames, config.window_stride, encoder.video_rate
-    windows_per_segment = (segment_frames - window_frames) // stride + 1
-    usable_seconds = (durations - 1 / rate).clip(min=0)
-    full_counts = np.floor(usable_seconds * rate / segment_frames).astype(np.int64)
-    remaining_frames = usable_seconds * rate - full_counts * segment_frames
+    windows_per_segment = config.windows_per_segment(encoder)
+    usable_frames = (durations - 1 / rate).clip(min=0) * rate
+    full_counts, remaining_frames = np.divmod(usable_frames, segment_frames)
+    full_counts = full_counts.astype(np.int64)
     tail_windows = (np.floor((remaining_frames - window_frames) / stride) + 1).clip(0, windows_per_segment - 1)
     recording_indices = np.repeat(np.arange(len(durations)), full_counts)
-    first_segment_indices = np.cumsum(full_counts) - full_counts
-    local_indices = np.arange(full_counts.sum()) - np.repeat(first_segment_indices, full_counts)
+    starts = np.cumsum(full_counts) - full_counts
+    local_indices = np.arange(len(recording_indices)) - starts[recording_indices]
     full_starts = segment_frames / rate * local_indices
     full_segments = np.column_stack(
         (recording_indices, full_starts, np.full(len(recording_indices), windows_per_segment))
@@ -230,8 +223,7 @@ def write_durations(config_path: Path, output: Path, split: str, workers: int) -
     output.mkdir(parents=True, exist_ok=True)
     for name, source, keys in read_source_splits(config.data.sources, split):
         if source.samples is not None:
-            with fsspec.open(source.samples, "rb") as handle:
-                samples = pandas.read_parquet(handle, columns=["media_id", "duration_s"]).set_index("media_id")
+            samples = pandas.read_parquet(source.samples, columns=["media_id", "duration_s"]).set_index("media_id")
             durations = samples.loc[keys, "duration_s"].astype(float).tolist()
         else:
             dataset = ClipDataset(key_examples(name, source, keys), config.data, config.encoder)

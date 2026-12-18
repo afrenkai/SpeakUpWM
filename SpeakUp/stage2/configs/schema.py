@@ -1,8 +1,7 @@
-import json
 from pathlib import Path
-from typing import Literal, Self
+from typing import Literal
 from pydantic import Field, PositiveFloat, PositiveInt
-from SpeakUp.configs.schema import EncoderConfig, RecordedControlsConfig, Schema
+from SpeakUp.models.schema import EncoderConfig, RecordedControlsConfig, Schema
 
 
 class FineTuneConfig(Schema):
@@ -27,6 +26,12 @@ class FineTuneConfig(Schema):
     seed: int = 0
 
 
+class SyntheticAcousticsConfig(Schema):
+    ear_spacing_m: PositiveFloat = 0.18
+    sound_speed_m_per_s: PositiveFloat = 343.0
+    ear_level_db: PositiveFloat = 8.0
+
+
 class StageTwoDataConfig(Schema):
     forecast_steps: PositiveInt
     turn_steps: PositiveInt
@@ -39,7 +44,7 @@ class StageTwoDataConfig(Schema):
     held_out_media_tokens: tuple[str, ...] = ()
     synthetic_scenes: PositiveInt | None = None
     synthetic_sounds: Path | None = None
-    synthetic_acoustics: Path | None = None
+    acoustics: SyntheticAcousticsConfig = SyntheticAcousticsConfig()
     panorama_media: Path | None = None
     panorama_recordings: dict[Literal["train", "validation", "test"], PositiveInt] = Field(default_factory=dict)
     minimum_spacing_seconds: PositiveFloat = 1.5
@@ -53,15 +58,7 @@ class StageTwoDataConfig(Schema):
 
 class StageTwoEvaluationConfig(Schema):
     euler_steps: PositiveInt
-    fit_width: PositiveInt
-    move_cost: PositiveFloat
     bootstrap_draws: PositiveInt
-
-
-class SyntheticAcousticsConfig(Schema):
-    ear_spacing_m: PositiveFloat
-    sound_speed_m_per_s: PositiveFloat
-    ear_level_db: PositiveFloat
 
 
 class StageTwoConfig(Schema):
@@ -69,63 +66,3 @@ class StageTwoConfig(Schema):
     fit: FineTuneConfig
     evaluation: StageTwoEvaluationConfig
     training_epochs: PositiveInt | None = None
-
-
-class CameraProjectionConfig(Schema):
-    field_of_view: float = Field(gt=0, lt=180)
-    overlap_residual: PositiveFloat
-    uncovered_residual: PositiveFloat
-
-
-class TransitionModelConfig(Schema):
-    width: PositiveInt
-    layers: PositiveInt
-    heads: PositiveInt
-    grid: PositiveInt
-    chunk: PositiveInt
-    camera: CameraProjectionConfig | None = None
-
-
-class TransitionFitConfig(Schema):
-    output: Path
-    model: TransitionModelConfig
-    epochs: PositiveInt
-    single_batch: PositiveInt
-    paired_batch: PositiveInt
-    workers: int = Field(ge=0)
-    learning_rate: PositiveFloat
-    audio_dropout: float = Field(ge=0, le=1)
-    audio_weight: PositiveFloat
-    rollout_weight: PositiveFloat
-    pairing_weight: PositiveFloat
-    pairing_temperature: PositiveFloat
-    paired_sources: tuple[str, ...]
-    warm_start: Path | None = None
-    expand_control_projection: bool = False
-    keep_video_projection: bool = False
-
-
-class TransitionConfig(StageTwoConfig):
-    transition: TransitionFitConfig
-
-    @classmethod
-    def from_fit(cls, fit: Path) -> Self:
-        payload = json.loads((fit / "config.json").read_text())
-        payload["fit"].setdefault("sources", [])
-        return cls.model_validate(payload, extra="ignore")
-
-
-class TransitionRefinementConfig(Schema):
-    warm_start: Path
-    validation_source: str = "panorama-validation"
-    inverse_width: PositiveInt
-    inverse_epochs: PositiveInt
-    inverse_batch: PositiveInt
-    inverse_learning_rate: PositiveFloat
-    minimum_sign_accuracy: float = Field(gt=0.5, le=1)
-    difference_weight: PositiveFloat
-    inverse_weight: PositiveFloat
-
-
-class TransitionRefinedRunConfig(TransitionConfig):
-    refinement: TransitionRefinementConfig

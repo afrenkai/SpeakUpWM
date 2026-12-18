@@ -8,13 +8,12 @@ from diffusers.models.embeddings import (
     get_2d_sincos_pos_embed,
     get_timestep_embedding,
 )
-from diffusers.training_utils import compute_density_for_timestep_sampling
-from einops import rearrange, reduce, repeat
+from einops import rearrange, repeat
 from torch import Tensor, nn
 from torch.nn import functional
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from torch.utils.checkpoint import checkpoint
-from SpeakUp.configs.schema import WorldModelConfig
+from SpeakUp.models.schema import WorldModelConfig
 
 
 @dataclass(frozen=True)
@@ -30,23 +29,11 @@ class RolloutConditioning:
     head: tuple[AttentionContext, ...]
 
 
-def attention_backend() -> str:
-    if not torch.cuda.is_available():
-        return "sdpa"
-    match torch.cuda.get_device_capability(torch.cuda.current_device())[0]:
-        case 8 | 10 | 12:
-            return "flex"
-        case 9:
-            return "flex_flash"
-        case _:
-            return "sdpa"
-
-
-def modulation(dimension: int, outputs: int) -> nn.Sequential:
-    layer = nn.Linear(dimension, outputs)
+def zero_linear(inputs: int, outputs: int) -> nn.Linear:
+    layer = nn.Linear(inputs, outputs)
     nn.init.zeros_(layer.weight)
     nn.init.zeros_(layer.bias)
-    return nn.Sequential(nn.SiLU(), layer)
+    return layer
 
 
 class Attention(nn.Module):
@@ -62,15 +49,9 @@ class Attention(nn.Module):
         self.query_norm = nn.RMSNorm(head_dimension)
         self.key_norm = nn.RMSNorm(head_dimension)
         self.audio_projections = nn.ModuleDict(
-            {
-                "query": nn.Linear(dimension, dimension),
-                "key": nn.Linear(dimension, dimension),
-                "value": nn.Linear(dimension, dimension),
-                "output": nn.Linear(dimension, dimension),
-                "query_norm": nn.RMSNorm(head_dimension),
-                "key_norm": nn.RMSNorm(head_dimension),
-            }
+            {name: nn.Linear(dimension, dimension) for name in ("query", "key", "value", "output")}
         )
+        self.audio_projections.update({name: nn.RMSNorm(head_dimension) for name in ("query_norm", "key_norm")})
 
     def project(self, grid: Tensor, name: str) -> Tensor:
         video_projection, video_norm = {
@@ -121,54 +102,45 @@ class Block(nn.Module):
     def __init__(self, dimension: int, heads: int, mlp_ratio: float, patches: int, backend: str) -> None:
         super().__init__()
         self.patches = patches
-        feed_forward_hidden = int(2 * dimension * mlp_ratio / 3)
+        inner_dim = int(2 * dimension * mlp_ratio / 3)
         self.self_attention = Attention(dimension, heads, patches, backend)
         self.cross_attention = Attention(dimension, heads, patches, backend)
-        self.feed_forward = FeedForward(dimension, inner_dim=feed_forward_hidden, activation_fn="swiglu")
-        self.self_norm = nn.RMSNorm(dimension, elementwise_affine=False)
-        self.cross_norm = nn.RMSNorm(dimension, elementwise_affine=False)
-        self.feed_forward_norm = nn.RMSNorm(dimension, elementwise_affine=False)
+        self.feed_forward = FeedForward(dimension, inner_dim=inner_dim, activation_fn="swiglu")
+        self.norm = nn.RMSNorm(dimension, elementwise_affine=False)
         self.context_norm = nn.RMSNorm(dimension)
-        self.modulation = modulation(dimension, dimension * 9)
+        self.modulation = nn.Sequential(nn.SiLU(), zero_linear(dimension, 9 * dimension))
         self.audio_layers = nn.ModuleDict(
             {
-                "feed_forward": FeedForward(dimension, inner_dim=feed_forward_hidden, activation_fn="swiglu"),
+                "feed_forward": FeedForward(dimension, inner_dim=inner_dim, activation_fn="swiglu"),
                 "context_norm": nn.RMSNorm(dimension),
-                "modulation": modulation(dimension, dimension * 9),
+                "modulation": nn.Sequential(nn.SiLU(), zero_linear(dimension, 9 * dimension)),
             }
         )
 
-    def modality(self, grid: Tensor, video: nn.Module, name: str) -> Tensor:
+    def apply_modalities(self, grid: Tensor, video: nn.Module, name: str) -> Tensor:
         patches = self.patches
         return torch.cat((video(grid[:, :, :patches]), self.audio_layers[name](grid[:, :, patches:])), dim=2)
 
     def prepare_context(self, context: Tensor) -> AttentionContext:
-        return self.cross_attention.prepare_context(self.modality(context, self.context_norm, "context_norm"))
+        return self.cross_attention.prepare_context(self.apply_modalities(context, self.context_norm, "context_norm"))
 
     def forward(
         self, grid: Tensor, context: Tensor | AttentionContext, condition: Tensor, mask: Tensor | BlockMask
     ) -> Tensor:
-        condition = condition.expand(-1, -1, grid.shape[2], -1) if condition.shape[2] == 1 else condition
-        (
-            self_shift,
-            self_scale,
-            self_gate,
-            cross_shift,
-            cross_scale,
-            cross_gate,
-            feed_shift,
-            feed_scale,
-            feed_gate,
-        ) = self.modality(condition, self.modulation, "modulation").chunk(9, dim=-1)
-        # Zero-initialized gates let the block start as an identity map.
-        attended = self.self_norm(grid) * (1 + self_scale) + self_shift
+        condition = condition.expand(-1, -1, grid.shape[2], -1)
+        modulation = self.apply_modalities(condition, self.modulation, "modulation")
+        attention, cross, feed = modulation.chunk(3, dim=-1)
+        self_shift, self_scale, self_gate = attention.chunk(3, dim=-1)
+        cross_shift, cross_scale, cross_gate = cross.chunk(3, dim=-1)
+        feed_shift, feed_scale, feed_gate = feed.chunk(3, dim=-1)
+        attended = self.norm(grid) * (1 + self_scale) + self_shift
         grid = grid + self_gate * self.self_attention(attended, attended, mask)
-        crossed = self.cross_norm(grid) * (1 + cross_scale) + cross_shift
+        crossed = self.norm(grid) * (1 + cross_scale) + cross_shift
         if isinstance(context, Tensor):
             context = self.prepare_context(context)
         grid = grid + cross_gate * self.cross_attention(crossed, context, None)
-        fed = self.feed_forward_norm(grid) * (1 + feed_scale) + feed_shift
-        return grid + feed_gate * self.modality(fed, self.feed_forward, "feed_forward")
+        fed = self.norm(grid) * (1 + feed_scale) + feed_shift
+        return grid + feed_gate * self.apply_modalities(fed, self.feed_forward, "feed_forward")
 
 
 class Tokens(nn.Module):
@@ -186,34 +158,22 @@ class Tokens(nn.Module):
         self.register_buffer("channel_positions", channel - channel.mean(dim=0, keepdim=True), persistent=False)
 
     def forward(self, video: Tensor, audio: Tensor, start: int, action: Tensor | float = 0.0) -> Tensor:
-        steps = video.shape[1]
-        frames = rearrange(
-            get_timestep_embedding(
-                torch.arange(start, start + steps, device=video.device).float(), self.hidden, flip_sin_to_cos=True
-            ),
-            "time hidden -> 1 time 1 hidden",
-        )
-        video_tokens = self.video_projection(video) + self.modality_embedding.weight[0] + frames + action
-        video_tokens = video_tokens + rearrange(self.spatial_positions.to(video), "patch hidden -> 1 1 patch hidden")
+        times = torch.arange(start, start + video.shape[1], device=video.device, dtype=torch.float32)
+        frames = get_timestep_embedding(times, self.hidden, flip_sin_to_cos=True)
         audio = rearrange(audio, "batch time (channel feature) -> batch time channel feature", channel=self.channels)
-        audio_tokens = (
-            self.audio_projection(audio)
-            + self.modality_embedding.weight[1]
-            + frames
-            + rearrange(self.channel_positions, "channel hidden -> 1 1 channel hidden")
-            + action
+        video_tokens = (
+            self.video_projection(video) + self.modality_embedding.weight[0] + self.spatial_positions.to(video)
         )
-        return torch.cat((video_tokens, audio_tokens), dim=2)
+        audio_tokens = self.audio_projection(audio) + self.modality_embedding.weight[1] + self.channel_positions
+        return torch.cat((video_tokens, audio_tokens), dim=2) + frames[None, :, None] + action
 
 
 class OutputProjection(nn.Module):
     def __init__(self, hidden: int, outputs: int) -> None:
         super().__init__()
         self.normalization = nn.RMSNorm(hidden, elementwise_affine=False)
-        self.modulation = modulation(hidden, hidden * 2)
-        self.output_projection = nn.Linear(hidden, outputs)
-        nn.init.zeros_(self.output_projection.weight)
-        nn.init.zeros_(self.output_projection.bias)
+        self.modulation = nn.Sequential(nn.SiLU(), zero_linear(hidden, 2 * hidden))
+        self.output_projection = zero_linear(hidden, outputs)
 
     def forward(self, tokens: Tensor, condition: Tensor) -> Tensor:
         shift, scale = self.modulation(condition).chunk(2, dim=-1)
@@ -226,7 +186,10 @@ class FlowPredictor(nn.Module):
         hidden, grid = config.backbone.hidden_dimension, config.spatial_grid
         patches = grid[0] * grid[1]
         self.activation_checkpointing = False
-        backend = attention_backend() if config.attention_backend == "auto" else config.attention_backend
+        backend = config.attention_backend
+        if backend == "auto":
+            major = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else None
+            backend = {8: "flex", 9: "flex_flash", 10: "flex", 12: "flex"}.get(major, "sdpa")
         self.backend = backend
         self.noise_time_projection = GaussianFourierProjection(hidden // 2, scale=1.0, set_W_to_weight=False, log=False)
         self.null_action = nn.Parameter(torch.zeros(config.action_dimension))
@@ -234,9 +197,7 @@ class FlowPredictor(nn.Module):
         if self.control_settings is not None:
             scales = self.control_settings.axis_scales
             self.register_buffer("axis_scales", torch.tensor(scales), persistent=False)
-            self.control_adapter = nn.Linear(self.control_settings.buttons + len(scales), config.action_dimension)
-            nn.init.zeros_(self.control_adapter.weight)
-            nn.init.zeros_(self.control_adapter.bias)
+            self.control_adapter = zero_linear(self.control_settings.buttons + len(scales), config.action_dimension)
         self.backbone_target_tokens = Tokens(video_dimension, audio_dimension, hidden, grid, channels)
         self.backbone_context_tokens = Tokens(video_dimension, audio_dimension, hidden, grid, channels)
         self.backbone_action_projection = nn.Linear(config.action_dimension, hidden, bias=False)
@@ -290,13 +251,9 @@ class FlowPredictor(nn.Module):
         first_frame = starts // tokens
         last_frame = ends.clamp_max(length - 1) // tokens
         complete_blocks = ends < length
-        # A query can attend to its own frame and earlier frames. Only blocks crossing that boundary need a mask.
         nonempty = last_frame[:, None] >= first_frame[None, :]
         full = (first_frame[:, None] >= last_frame[None, :]) & complete_blocks[:, None] & complete_blocks[None, :]
         partial = nonempty & ~full
-
-        def frame_causal(batch: Tensor, head: Tensor, query: Tensor, key: Tensor) -> Tensor:
-            return query // tokens >= key // tokens
 
         return BlockMask.from_kv_blocks(
             partial.sum(dim=-1, dtype=torch.int32)[None, None],
@@ -304,7 +261,7 @@ class FlowPredictor(nn.Module):
             full.sum(dim=-1, dtype=torch.int32)[None, None],
             full.int().argsort(dim=-1, descending=True, stable=True).int()[None, None],
             BLOCK_SIZE=block_size,
-            mask_mod=frame_causal,
+            mask_mod=lambda batch, head, query, key: query // tokens >= key // tokens,
             seq_lengths=(length, length),
         )
 
@@ -336,7 +293,7 @@ class FlowPredictor(nn.Module):
         self,
         noisy_video: Tensor,
         noisy_audio: Tensor,
-        start_time: Tensor,
+        video_time: Tensor,
         context_video: Tensor,
         context_audio: Tensor,
         context_noise: Tensor | None = None,
@@ -351,12 +308,14 @@ class FlowPredictor(nn.Module):
             backbone_context, head_context = self.context_tokens(context_video, context_audio, context_controls)
         else:
             mask = conditioning.mask
-        level = torch.zeros_like(start_time) if context_noise is None else context_noise
-        audio_offset = torch.zeros_like(start_time) if audio_time is None else audio_time - start_time
+        if audio_time is None:
+            audio_time = video_time
+        if context_noise is None:
+            context_noise = torch.zeros_like(video_time)
         condition = (
-            self.start_time_embedding(self.noise_time_projection(start_time))
-            + self.duration_embedding(self.noise_time_projection(audio_offset))
-            + self.context_noise_embedding(self.noise_time_projection(level))
+            self.start_time_embedding(self.noise_time_projection(video_time))
+            + self.duration_embedding(self.noise_time_projection(audio_time - video_time))
+            + self.context_noise_embedding(self.noise_time_projection(context_noise))
         )
         action = self.embed_controls(target_controls)
         grid = self.backbone_target_tokens(noisy_video, noisy_audio, 0, self.backbone_action_projection(action))
@@ -367,7 +326,6 @@ class FlowPredictor(nn.Module):
             arguments = (grid, context, backbone_condition, mask)
             grid = checkpoint(block, *arguments, use_reentrant=False) if checkpointed else block(*arguments)
         head = self.diffusion_head
-        # The head embeds the noisy latents again and receives backbone features through its modulation.
         head_condition = head.condition_projection(functional.silu(grid + backbone_condition))
         grid = head.target_tokens(noisy_video, noisy_audio, 0, head.action_projection(action))
         for index, block in enumerate(head.blocks):
@@ -377,72 +335,16 @@ class FlowPredictor(nn.Module):
         video = head.video_output(grid[:, :, :patches], head_condition[:, :, :patches])
         audio = head.audio_output(grid[:, :, patches:], head_condition[:, :, patches:])
         audio = rearrange(audio, "batch time token feature -> batch time (token feature)")
-        # Convert the clean estimate to velocity. Bound the denominator near the clean endpoint.
-        remaining = (1.0 - start_time).clamp_min(0.05)
-        audio_remaining = remaining if audio_time is None else (1.0 - audio_time).clamp_min(0.05)
+        video_remaining = (1.0 - video_time).clamp_min(0.05)
+        audio_remaining = (1.0 - audio_time).clamp_min(0.05)
         return (
-            (video - noisy_video) / rearrange(remaining, "batch -> batch 1 1 1"),
+            (video - noisy_video) / rearrange(video_remaining, "batch -> batch 1 1 1"),
             (audio - noisy_audio) / rearrange(audio_remaining, "batch -> batch 1 1"),
         )
 
 
-def draw_flow_time(reference: Tensor, shift: float) -> Tensor:
-    time = compute_density_for_timestep_sampling("logit_normal", reference.shape[0], 0.0, 1.0, device=reference.device)
-    return time / (shift - (shift - 1.0) * time)
-
-
-def flow_terms(
-    predictor: FlowPredictor,
-    video: Tensor,
-    audio: Tensor,
-    context_steps: int,
-    shift: float,
-    context_noise_level: float,
-    audio_mask: Tensor,
-    controls: Tensor | None = None,
-    context_audio_mask: Tensor | None = None,
-    audio_time_shift: float | None = None,
-) -> tuple[Tensor, Tensor, Tensor]:
-    context_video, context_audio = video[:, :context_steps].detach(), audio[:, :context_steps].detach()
-    target_video = video[:, context_steps:].detach() - context_video[:, -1:]
-    target_audio = audio[:, context_steps:].detach()
-    time = draw_flow_time(video, shift)
-    audio_clock = None if audio_time_shift is None else draw_flow_time(audio, audio_time_shift)
-    video_noise, audio_noise = torch.randn_like(target_video), torch.randn_like(target_audio)
-    video_time = rearrange(time, "b -> b 1 1 1")
-    audio_time = rearrange(time if audio_clock is None else audio_clock, "b -> b 1 1")
-    video_state = (1.0 - video_time) * video_noise + video_time * target_video
-    audio_state = (1.0 - audio_time) * audio_noise + audio_time * target_audio
-    context_noise = None
-    if context_noise_level > 0:
-        # Corrupt both context modalities at the same level. Keep the video reference from before this corruption.
-        context_noise = context_noise_level * torch.rand(video.shape[0], device=video.device, dtype=video.dtype)
-        video_level, audio_level = rearrange(context_noise, "b -> b 1 1 1"), rearrange(context_noise, "b -> b 1 1")
-        context_video = (1.0 - video_level) * context_video + video_level * torch.randn_like(context_video)
-        context_audio = (1.0 - audio_level) * context_audio + audio_level * torch.randn_like(context_audio)
-    if context_audio_mask is not None:
-        context_audio = context_audio * context_audio_mask
-    video_velocity, audio_velocity = predictor(
-        video_state,
-        audio_state,
-        time,
-        context_video,
-        context_audio,
-        context_noise,
-        target_controls=None if controls is None else controls[:, context_steps:],
-        context_controls=None if controls is None else controls[:, :context_steps],
-        audio_time=audio_clock,
-    )
-    video_error = (video_velocity.float() - (target_video - video_noise).float()).square()
-    step_error = reduce(video_error, "batch time patch feature -> time", "mean")
-    video_loss = step_error.mean()
-    audio_error = (audio_velocity.float() - (target_audio - audio_noise).float()).square()
-    audio_loss = (audio_error * audio_mask).mean() / audio_mask.mean()
-    return video_loss + audio_loss, video_loss, audio_loss
-
-
 @torch.no_grad()
-def sample(
+def sample_flow(
     predictor: FlowPredictor,
     video_state: Tensor,
     audio_state: Tensor,
@@ -463,14 +365,12 @@ def sample(
         video_state, audio_state, context_video, context_audio, context_controls
     )
     for index, timestep in enumerate(video_scheduler.timesteps):
-        time = (1.0 - video_scheduler.sigmas[index]).expand(video_state.shape[0])
-        audio_time = (
-            None if audio_time_shift is None else (1.0 - audio_scheduler.sigmas[index]).expand(audio_state.shape[0])
-        )
+        video_time = (1 - video_scheduler.sigmas[index]).expand(len(video_state))
+        audio_time = (1 - audio_scheduler.sigmas[index]).expand(len(audio_state))
         video_velocity, audio_velocity = predictor(
             video_state,
             audio_state,
-            time,
+            video_time,
             context_video,
             context_audio,
             target_controls=target_controls,
