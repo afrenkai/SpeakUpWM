@@ -16,3 +16,6 @@ vizdoom-crash.log
 .env.*
 logs/
 .vscode/
+*.mp4
+/Demo/backend/replay_assets/
+docs/*

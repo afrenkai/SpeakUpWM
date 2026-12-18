@@ -1096,7 +1096,7 @@ name = "jaxtyping"
 version = "0.3.11"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "wadler-lindig", marker = "sys_platform == 'linux' or (sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-7-speakup-cpu') or (sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'extra-7-speakup-ampere' and extra != 'extra-7-speakup-ampere13' and extra != 'extra-7-speakup-hopper') or (sys_platform == 'darwin' and extra == 'extra-7-speakup-cpu' and extra == 'extra-7-speakup-hopper') or (sys_platform == 'emscripten' and extra == 'extra-7-speakup-cpu' and extra == 'extra-7-speakup-hopper') or (sys_platform == 'win32' and extra == 'extra-7-speakup-cpu' and extra == 'extra-7-speakup-hopper') or (extra == 'extra-7-speakup-ampere' and extra == 'extra-7-speakup-ampere13') or (extra == 'extra-7-speakup-ampere' and extra == 'extra-7-speakup-cpu') or (extra == 'extra-7-speakup-ampere' and extra == 'extra-7-speakup-hopper') or (extra == 'extra-7-speakup-ampere13' and extra == 'extra-7-speakup-cpu') or (extra == 'extra-7-speakup-ampere13' and extra == 'extra-7-speakup-hopper')" },
+    { name = "wadler-lindig" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/91/c1/091b8852bd7cbf50bd655543c8506033cf4029300c67f8c176c1286879a9/jaxtyping-0.3.11.tar.gz", hash = "sha256:b09c14acf6686feb9e0df5b0d8c6e7c5b6f8d36bf059ee54cd522a186c2ef050", size = 46489, upload-time = "2026-06-13T18:35:23.167Z" }
 wheels = [
@@ -2959,11 +2959,13 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "accelerate" },
+    { name = "beartype" },
     { name = "diffusers" },
     { name = "einops" },
     { name = "fsspec" },
     { name = "gram-newton-schulz-ampere", marker = "sys_platform == 'linux' or (extra == 'extra-7-speakup-ampere' and extra == 'extra-7-speakup-ampere13') or (extra == 'extra-7-speakup-ampere' and extra == 'extra-7-speakup-cpu') or (extra == 'extra-7-speakup-ampere' and extra == 'extra-7-speakup-hopper') or (extra == 'extra-7-speakup-ampere13' and extra == 'extra-7-speakup-cpu') or (extra == 'extra-7-speakup-ampere13' and extra == 'extra-7-speakup-hopper') or (extra == 'extra-7-speakup-cpu' and extra == 'extra-7-speakup-hopper')" },
     { name = "huggingface-hub", extra = ["hf-xet"] },
+    { name = "jaxtyping" },
     { name = "numpy" },
     { name = "omegaconf" },
     { name = "pandas" },
@@ -3027,12 +3029,14 @@ dev = [
 requires-dist = [
     { name = "accelerate", specifier = ">=1.15.0" },
     { name = "apache-tvm-ffi", marker = "sys_platform == 'linux' and extra == 'hopper'", specifier = "==0.1.11" },
+    { name = "beartype", specifier = ">=0.22.9" },
     { name = "diffusers" },
     { name = "einops" },
     { name = "flash-attn-4", marker = "sys_platform == 'linux' and extra == 'hopper'", specifier = "==4.0.0b15" },
     { name = "fsspec" },
     { name = "gram-newton-schulz-ampere", marker = "sys_platform == 'linux'", git = "https://github.com/afrenkai/Gram-Newton-Schulz-Ampere.git" },
     { name = "huggingface-hub", extras = ["hf-xet"], specifier = ">=1.33.0" },
+    { name = "jaxtyping", specifier = ">=0.3.11" },
     { name = "numpy" },
     { name = "nvidia-cutlass-dsl", marker = "sys_platform == 'linux' and extra == 'hopper'", specifier = "==4.5.2" },
     { name = "omegaconf" },

@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"historyCacheSize":0}'>
+  <title>Recorded comparisons · SpeakUp</title>
+  <link rel="stylesheet" href="/static/demo.css">
+  <script defer src="/static/htmx.min.js"></script>
+</head>
+<body hx-headers='{{ {"X-CSRF-Token": csrf}|tojson }}' hx-history="false">
+  <main>
+    <nav aria-label="Forecast navigation"><a href="/">Back to forecasts</a></nav>
+    <h1>Recorded comparisons</h1>
+    {% for name, title in comparisons.items() %}
+    <section>
+      <h2>{{ title }} latent comparison</h2>
+      <p>Video-only and audio-video forecasts side by side. Saved 720p export.</p>
+      <video controls playsinline preload="none" src="/replays/footage/{{ name }}"></video>
+    </section>
+    {% endfor %}
+    <section>
+      <h2>360° ambulance replay</h2>
+      <p>Listen to the first second and compare which way the camera turns under each audio condition.</p>
+      <video controls playsinline preload="metadata" src="/replays/footage/ambulance"></video>
+    </section>
+    {% include "replay_status.html" %}
+    <section>
+      <h2>Recorded camera views</h2>
+      <p>The camera starts centered at {{ "%.1f"|format(cutoff) }} s. The three options show the recording at
+        {{ "%.1f"|format(replay_time) }} s with a {{ "%g"|format(field_of_view) }}° field of view.</p>
+      {% for name, title in views %}
+      <figure>
+        <img src="/replays/footage/{{ name }}" alt="{{ title }} recorded camera view" width="256" height="256">
+        <figcaption>{{ title }}</figcaption>
+      </figure>
+      {% endfor %}
+      <p>ODV 11, BusyStreets. <a href="https://doi.org/10.1109/ICMEW46912.2020.9105956">Source study</a></p>
+    </section>
+    {% if "hut-latent-stream" not in comparisons %}
+    <section>
+      <h2>Top Hut replay</h2>
+      <video controls playsinline preload="none" src="/replays/footage/top-hut"></video>
+    </section>
+    {% endif %}
+  </main>
+</body>
+</html>

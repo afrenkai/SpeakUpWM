@@ -1,0 +1,28 @@
+inherit: [stage2.yaml]
+
+data:
+  panorama_recordings: {train: 156}
+  cases_per_recording: {train: 24}
+  synthetic_sounds: ${oc.env:SPEAKUP_ROOT}/sft/cdit-70000-20261130/benchmark-assets/sounds/1s_all
+  synthetic_scenes: 1024
+  held_out_media_tokens: [RbgxpagCY_c]
+  source_catalogs:
+    vggsound: ${oc.env:SPEAKUP_ROOT}/catalog_mvp_v1/VGGSound_sources.jsonl
+  source_clips:
+    opencs2: 12000
+    opencs2-test: 144
+    sphere360: 1500
+    audioset: 1500
+    d2e: 1500
+    fairplay: 1500
+    greatest_hits: 1500
+    kinetics400: 1500
+    tau_av: 1500
+    vggsound: 1500
+fit:
+  sources: [opencs2, sphere360, panorama-train, synthetic]
+  observational_sources: [audioset, d2e, fairplay, greatest_hits, kinetics400, tau_av, vggsound]
+  recorded_controls: {buttons: 0, axis_scales: [2.816, 2.816, 1.0, 1.0], validity_flag: true}
+  resume: true
+  workers: 2
+training_epochs: 2

@@ -1,0 +1,28 @@
+<section id="results" aria-labelledby="runs-heading"
+         {% if runs|selectattr("status", "equalto", "queued")|list %}
+         hx-get="/runs" hx-trigger="every 10s" hx-swap="outerHTML"
+         {% endif %}>
+  <h2 id="runs-heading">Recent forecasts</h2>
+  <button type="button" hx-get="/runs" hx-target="#results" hx-swap="outerHTML">Refresh</button>
+  <p id="run-status"{% if failed %} class="error"{% endif %} role="status" aria-live="polite">{{ message }}</p>
+  {% if runs %}
+  <ol class="runs">
+    {% for run in runs %}
+    <li>
+      <strong>{{ run.filename }}</strong><br>
+      {{ "%g"|format(run.options.start) }} s start · {{ run.options.steps }} steps · seed {{ run.options.seed }}<br>
+      <time datetime="{{ run.created_at.isoformat() }}Z">{{ run.created_at.strftime("%b %d, %H:%M") }} UTC</time><br>
+      {% if run.status == "complete" %}
+      <a href="/runs/{{ run.run_id }}">View latents</a>
+      {% elif run.status == "queued" %}
+      <progress aria-label="Forecast pending"></progress> Waiting for the forecast…
+      {% else %}
+      <span role="status">Failed</span>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ol>
+  {% else %}
+  <p>Your forecast files will appear here.</p>
+  {% endif %}
+</section>

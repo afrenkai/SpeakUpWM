@@ -1,31 +1,38 @@
-module load cuda ffmpeg git
-# link ffpmpeg to proper location
-export LD_LIBRARY_PATH="$(dirname "$(dirname "$(which ffmpeg)")")/lib:${LD_LIBRARY_PATH:-}"
+if [[ "${1:-}" == offline ]]; then
+    module load "${@:2}"
+    requested_extra=
+else
+    module load cuda ffmpeg git
+    SPEAKUP_ROOT=/scratch/afrenk/speakup
+    requested_extra=${SPEAKUP_EXTRA:-}
+fi
+export SPEAKUP_ROOT=${SPEAKUP_ROOT:-/scratch/afrenk/speakup}
 export PATH="$HOME/.local/bin:$PATH"
-
-export SPEAKUP_ROOT=/scratch/afrenk/speakup
-export SPEAKUP_RUNS="$SPEAKUP_ROOT/stage1"
-export HF_HOME=/scratch/afrenk/huggingface
-export HF_TOKEN_PATH="$HOME/.cache/huggingface/token"
-export UV_CACHE_DIR=/scratch/afrenk/uv_cache
-export TRITON_CACHE_DIR="$SPEAKUP_ROOT/cache/triton"
-export TORCHINDUCTOR_CACHE_DIR="$SPEAKUP_ROOT/cache/inductor"
+export LD_LIBRARY_PATH="$(dirname "$(dirname "$(command -v ffmpeg)")")/lib:${LD_LIBRARY_PATH:-}"
+export HF_HOME=/scratch/afrenk/huggingface UV_CACHE_DIR=/scratch/afrenk/uv_cache
 export PYTHONUNBUFFERED=1 OMP_NUM_THREADS=4
 
-#TODO: replace with the hacky py script I have instead. would rather not cut -d. -f1 
-SPEAKUP_CAPABILITY=$( (nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null || true) | head -1 | cut -d. -f1)
-
-case "${SPEAKUP_EXTRA:-$SPEAKUP_CAPABILITY}" in
-    8) SPEAKUP_EXTRA=ampere ;;
-    9) SPEAKUP_EXTRA=hopper ;;
-    10 | 12) SPEAKUP_EXTRA=ampere13 ;;
-    ampere | ampere13 | hopper | cpu) ;;
-    *) echo "No dependency extra for compute capability $SPEAKUP_CAPABILITY" >&2; exit 1 ;;
+capabilities=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null || true)
+first_gpu=${capabilities%%$'\n'*}
+capability=${first_gpu%%.*}
+extra=${requested_extra:-$capability}
+case "$extra" in
+    8) extra=ampere ;;
+    9) extra=hopper ;;
+    10|12) extra=ampere13 ;;
+    ampere|ampere13|hopper|cpu) ;;
+    *) printf 'No dependency extra for %s\n' "${extra:-unknown GPU capability}" >&2; return 1 ;;
 esac
+export UV_PROJECT_ENVIRONMENT="$SPEAKUP_ROOT/venvs/$extra"
 
-# make venv based on cc
-export SPEAKUP_CAPABILITY SPEAKUP_EXTRA 
-export UV_PROJECT_ENVIRONMENT="$SPEAKUP_ROOT/venvs/$SPEAKUP_EXTRA"
-set -a
-source "${ENV_FILE:-.env}"
-set +a
+if [[ "${1:-}" == offline ]]; then
+    export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
+else
+    export SPEAKUP_CAPABILITY="$capability" SPEAKUP_EXTRA="$extra"
+    export SPEAKUP_RUNS="$SPEAKUP_ROOT/stage1"
+    export HF_TOKEN_PATH="$HOME/.cache/huggingface/token"
+    export TRITON_CACHE_DIR="$SPEAKUP_ROOT/cache/triton" TORCHINDUCTOR_CACHE_DIR="$SPEAKUP_ROOT/cache/inductor"
+    set -a
+    source "${ENV_FILE:-.env}"
+    set +a
+fi

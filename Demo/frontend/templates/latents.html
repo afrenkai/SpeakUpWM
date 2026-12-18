@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Forecast latents · SpeakUp</title>
+  <link rel="stylesheet" href="/static/demo.css">
+  <script defer src="/static/latents.js"></script>
+</head>
+<body>
+  <main>
+    <nav aria-label="Forecast navigation"><a href="/">Back to forecasts</a></nav>
+    <h1 class="forecast-title">{{ run.filename }}</h1>
+    <p>Clip start {{ "%g"|format(run.options.start) }} s. <a href="/predict/{{ run.run_id }}" download>Download tensors</a></p>
+    <button id="latent-play" type="button" {% if latents.steps < 2 %}disabled{% endif %}>Play forecast</button>
+    <label>Forecast step
+      <input id="latent-step" type="range" min="0" max="{{ latents.steps - 1 }}" value="0">
+      <output id="latent-time" for="latent-step"></output>
+    </label>
+
+    {% if latents.panels|length > 1 %}
+    <p>Shared color scale fitted on the observed clip.
+      {% if latents.panels[0].action_source == "Inspection policy" %}SpeakUp uses the inspection policy. V-JEPA uses visual matching.{% endif %}
+    </p>
+    {% endif %}
+    <section class="{% if latents.panels|length > 1 %}latent-panels{% endif %}">
+      {% for panel in latents.panels %}
+      <article>
+        <h2>{{ panel.title }}</h2>
+        <p>{{ panel.grid_size }} × {{ panel.grid_size }} patches</p>
+        <div class="latent-view">
+          <canvas class="video-latents" width="512" height="512" role="img"
+                  aria-label="{{ panel.title }} video latents"></canvas>
+          {% if panel.action is not none %}
+          <div class="keyboard" role="img" aria-label="{{ panel.action_source }} {{ {-1: 'Left', 0: 'Hold', 1: 'Right'}[panel.action] }}">
+            {% for action, key in [(-1, '←'), (0, 'Hold'), (1, '→')] %}
+            <kbd{% if panel.action == action %} class="selected"{% endif %}>{{ key }}</kbd>
+            {% endfor %}
+          </div>
+          {% endif %}
+        </div>
+      </article>
+      {% endfor %}
+    </section>
+    <details {% if latents.panels|length == 1 %}open{% endif %}>
+      <summary>{% if latents.panels|length > 1 %}SpeakUp stereo audio{% else %}Audio{% endif %} latent magnitude</summary>
+      <p>Root mean square across each channel’s latent features. The marker shows the selected step.</p>
+      <canvas id="audio-latents" width="640" height="320" role="img"
+              aria-label="Left, right and spatial audio latent magnitude across forecast steps"></canvas>
+      <ul>
+        <li class="audio-left">Left <output id="audio-left" for="latent-step"></output></li>
+        <li class="audio-right">Right <output id="audio-right" for="latent-step"></output></li>
+        <li class="audio-spatial">Spatial <output id="audio-spatial" for="latent-step"></output></li>
+      </ul>
+    </details>
+    <template id="latent-data">{{ latents|tojson }}</template>
+  </main>
+</body>
+</html>

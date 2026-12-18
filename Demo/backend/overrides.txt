@@ -1,0 +1,4 @@
+# SGLang's timm pin predates the DINOv3 encoder used by SpeakUp.
+timm==1.0.30
+# Replace SGLang-Omni's affected pin with SpeakUp's Diffusers release.
+diffusers==0.40.0
