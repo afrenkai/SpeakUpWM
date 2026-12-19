@@ -11,7 +11,7 @@ from transformers.trainer_utils import get_last_checkpoint
 from SpeakUp.configs.loading import load_run_settings
 from SpeakUp.configs.schema import PretrainConfig
 from SpeakUp.models.speakup import SpeakUp
-from SpeakUp.stage2.configs.schema import FineTuneConfig, StageTwoConfig
+from SpeakUp.configs.schema import FineTuneConfig, StageTwoConfig
 from SpeakUp.stage2.data.latents import encode_latents
 from SpeakUp.stage2.data.sources import StageTwoSource
 from SpeakUp.utils.hub import load_control_model

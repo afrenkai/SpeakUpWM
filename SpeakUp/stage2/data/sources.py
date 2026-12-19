@@ -17,7 +17,7 @@ from torchcodec.transforms import Resize
 from SpeakUp.configs.loading import load_run_settings
 from SpeakUp.configs.schema import DatasetConfig, EncoderConfig, PretrainConfig
 from SpeakUp.stage1.clips import AVExample, ClipDataset, key_examples, read_shard_span
-from SpeakUp.stage2.configs.schema import StageTwoConfig, SyntheticAcousticsConfig
+from SpeakUp.configs.schema import StageTwoConfig, SyntheticAcousticsConfig
 from SpeakUp.stage2.data.latents import game_controls, stage2_controls
 from SpeakUp.stage2.data.panoramic_turn import TurnWindow, perspective, rotate_foa
 from SpeakUp.stage2.data.starss import StarssRecording, choose_recordings, starss_windows
@@ -386,7 +386,7 @@ class SyntheticSource(Dataset[dict[str, Tensor]]):
         self.count = data.synthetic_scenes
         self.settings, self.encoder = settings, encoder
         self.acoustics = SyntheticAcousticsConfig.model_validate(
-            load_run_settings(Path(__file__).resolve().parents[1] / "configs" / data.synthetic_acoustics, [])
+            load_run_settings(Path(__file__).resolve().parents[2] / "configs" / data.synthetic_acoustics, [])
         )
         self.sounds = load_sounds(data.synthetic_sounds, encoder.sample_rate)
 

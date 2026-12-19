@@ -7,7 +7,7 @@ import torch
 from pydantic import TypeAdapter
 from safetensors.torch import load_model
 from torch import Tensor
-from SpeakUp.stage2.configs.policy import InspectionPolicyConfig, ReplayPolicyConfig
+from SpeakUp.configs.policy import InspectionPolicyConfig, ReplayPolicyConfig
 from SpeakUp.stage2.data.transition import (
     Replay,
     actor_input,

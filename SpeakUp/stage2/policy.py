@@ -10,7 +10,7 @@ from torch import Tensor
 from torch.distributions import Bernoulli, Categorical
 from torch.nn import functional
 from SpeakUp.configs.loading import load_run_settings
-from SpeakUp.stage2.configs.policy import InspectionPolicyConfig, PanoramaPolicyConfig, ReplayPolicyConfig
+from SpeakUp.configs.policy import InspectionPolicyConfig, PanoramaPolicyConfig, ReplayPolicyConfig
 from SpeakUp.stage2.data.transition import (
     PolicyBatch,
     Replay,

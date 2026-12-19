@@ -26,7 +26,7 @@ from Demo.backend.schema import (
 )
 from SpeakUp.configs.schema import EncoderConfig, WorldModelConfig
 from SpeakUp.models.world_model import Attention, AttentionContext
-from SpeakUp.stage2.configs.schema import TransitionConfig
+from SpeakUp.configs.schema import TransitionConfig
 from SpeakUp.stage2.models.transition import InspectionPolicy
 from SpeakUp.utils.hub import SpeakUpModel
 from SpeakUp.utils.hub_types import SpeakUpConfig

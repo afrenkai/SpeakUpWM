@@ -2,7 +2,7 @@ from beartype import beartype
 from jaxtyping import Float, jaxtyped
 from torch import Tensor
 from torch.nn import functional
-from SpeakUp.stage2.configs.policy import ActionSelection
+from SpeakUp.configs.policy import ActionSelection
 
 
 @jaxtyped(typechecker=beartype)

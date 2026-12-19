@@ -13,7 +13,7 @@ from torch.nn import functional
 from torch.utils.data import ConcatDataset, DataLoader
 from SpeakUp.configs.loading import load_run_settings
 from SpeakUp.configs.schema import PretrainConfig
-from SpeakUp.stage2.configs.schema import TransitionConfig, TransitionFitConfig, TransitionRefinedRunConfig
+from SpeakUp.configs.schema import TransitionConfig, TransitionFitConfig, TransitionRefinedRunConfig
 from SpeakUp.stage2.data.sources import StageTwoSource
 from SpeakUp.stage2.data.transition import (
     TransitionBatch,

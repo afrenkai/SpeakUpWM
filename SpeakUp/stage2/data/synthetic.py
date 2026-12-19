@@ -3,7 +3,7 @@ import torch
 from jaxtyping import Float
 from numpy.typing import NDArray
 from torch import Tensor
-from SpeakUp.stage2.configs.schema import SyntheticAcousticsConfig
+from SpeakUp.configs.schema import SyntheticAcousticsConfig
 
 
 def box_intersection(
