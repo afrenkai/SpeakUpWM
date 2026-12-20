@@ -1,9 +1,17 @@
+from argparse import ArgumentParser
+from pathlib import Path
 from subprocess import DEVNULL, CalledProcessError, TimeoutExpired, check_output
+import torch
 from beartype import beartype
 from jaxtyping import Float32, UInt8, jaxtyped
+from PIL import Image
 from safetensors.torch import save
 from torch import Tensor
+from torchcodec.decoders import AudioDecoder, VideoDecoder
+from torchcodec.transforms import Resize
+from Demo.backend.schema import CameraSettings, PanoramaSample, ReplayAssets
 from SpeakUp.models.schema import EncoderConfig
+from SpeakUp.stage2.models.spatial import perspective, rotate_foa
 from SpeakUp.utils.example_read import ClipReader
 
 
@@ -69,3 +77,77 @@ def read_context(
     except (RuntimeError, ValueError, IndexError, NotImplementedError) as error:
         raise InvalidClip("Unable to decode the requested audio-video window.") from error
     return frames, waveform, start
+
+
+def panorama_camera(movie: Path, sample: PanoramaSample) -> VideoDecoder:
+    return VideoDecoder(movie, seek_mode="exact", transforms=[Resize(sample.panorama_size)])
+
+
+def prepare_panorama_context(
+    movie: Path, config: EncoderConfig, sample: PanoramaSample, *, include_policy: bool = False
+) -> bytes:
+    camera = CameraSettings()
+    count = min(round(sample.cutoff * config.video_rate), config.context_frames)
+    times = [sample.cutoff - index / config.video_rate for index in reversed(range(count))]
+    panoramas = panorama_camera(movie, sample).get_frames_played_at(seconds=times).data
+    headings = torch.full((count,), sample.heading)
+
+    def opening(size: int) -> UInt8[Tensor, "1 time 3 height width"]:
+        frames = (
+            perspective(panoramas, headings, size, camera.field_of_view_degrees).round().clamp(0, 255).to(torch.uint8)
+        )
+        lead = frames[:1].expand(config.context_frames - count, -1, -1, -1)
+        return torch.cat((lead, frames))[None]
+
+    decoder = AudioDecoder(movie, sample_rate=config.sample_rate)
+    audio = decoder.get_samples_played_in_range(start_seconds=0, stop_seconds=sample.cutoff).data
+    if audio.shape != (4, round(sample.cutoff * config.sample_rate)):
+        raise InvalidClip("Expected four channels of panoramic audio through the cutoff.")
+    samples = config.context_frames * config.samples_per_frame
+    ordered = audio[list(sample.channel_order), -samples:]
+    stereo = rotate_foa(ordered[None], headings[:1])[:, :2]
+    waveform = stereo.new_zeros((1, 4, samples + config.samples_per_frame))
+    waveform[:, :2, samples - stereo.shape[-1] : samples] = stereo
+    context = {"frames": opening(config.image_size), "waveform": waveform}
+    if include_policy and config.image_size != camera.image_size:
+        context["policy_frames"] = opening(camera.image_size)
+    return save(context)
+
+
+def save_view(view: Float32[Tensor, "3 height width"], path: Path) -> None:
+    pixels = view.round().clamp(0, 255).to(torch.uint8).movedim(0, -1).contiguous()
+    Image.fromarray(pixels.numpy()).save(path, lossless=True)
+
+
+def prepare_panorama_replay(movie: Path, assets: ReplayAssets) -> None:
+    sample, camera_settings = PanoramaSample(), CameraSettings()
+    angles = torch.tensor(camera_settings.action_degrees)
+    heading = torch.tensor([sample.heading])
+    camera = panorama_camera(movie, sample)
+    panoramas = camera.get_frames_played_at(
+        seconds=[sample.cutoff, sample.cutoff + camera_settings.forecast_seconds]
+    ).data
+    opening = perspective(panoramas[:1], heading, camera_settings.image_size, camera_settings.field_of_view_degrees)
+    replays = perspective(
+        panoramas[1:].expand(len(angles), -1, -1, -1),
+        heading + angles,
+        camera_settings.image_size,
+        camera_settings.field_of_view_degrees,
+    )
+    assets.directory.mkdir(parents=True, exist_ok=True)
+    footage = assets.footage()
+    save_view(opening[0], footage["opening"])
+    for index, name in enumerate(("left", "center", "right")):
+        save_view(replays[index], footage[name])
+
+
+def main() -> None:
+    parser = ArgumentParser(description="Prepare the recorded ambulance replay frames.")
+    parser.add_argument("clip", type=Path)
+    parser.add_argument("output", type=Path)
+    options = parser.parse_args()
+    prepare_panorama_replay(options.clip, ReplayAssets(directory=options.output))
+
+
+if __name__ == "__main__":
+    main()

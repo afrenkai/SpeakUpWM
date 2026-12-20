@@ -179,14 +179,14 @@ class CameraSettings(BaseModel):
     image_size: int = 256
     field_of_view_degrees: float = 76.0
     action_degrees: tuple[float, float, float] = (-48.0, 0.0, 48.0)
-    sample_rate: int = 48000
     forecast_seconds: float = 0.4
 
 
-class AmbulanceSample(BaseModel):
+class PanoramaSample(BaseModel):
     cutoff: float = 1.0
     heading: float = 0.0
     panorama_size: tuple[int, int] = (360, 720)
+    channel_order: tuple[int, int, int, int] = (0, 2, 3, 1)
 
 
 class PlaybackPreset(BaseModel):
@@ -236,7 +236,7 @@ class ReplayAssets(BaseModel):
         )
 
     def playback_presets(self) -> tuple[PlaybackPreset, ...]:
-        cutoff = AmbulanceSample().cutoff
+        cutoff = PanoramaSample().cutoff
         presets = (
             self.hut(),
             PlaybackPreset(

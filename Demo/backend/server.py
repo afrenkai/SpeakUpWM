@@ -27,10 +27,9 @@ from starlette.datastructures import UploadFile
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.staticfiles import StaticFiles
-from Demo.backend.ambulance_media import prepare_ambulance_forecast
+from Demo.backend.media import prepare_panorama_context
 from Demo.backend.runs import ForecastQueue, RunStore
 from Demo.backend.schema import (
-    AmbulanceSample,
     CameraSettings,
     DeploymentSettings,
     ForecastMode,
@@ -38,6 +37,7 @@ from Demo.backend.schema import (
     ForecastWorker,
     LatentPanel,
     LatentPreview,
+    PanoramaSample,
     PasswordSettings,
     ReplayAssets,
     normalize_username,
@@ -339,7 +339,13 @@ def demo_router(
         options = ForecastOptions(start=preset.start, steps=preset.steps, seed=preset.seed, compare=True)
         try:
             if name == "ambulance":
-                context = await to_thread(prepare_ambulance_forecast, source, queue.encoder, bool(settings.policy_path))
+                context = await to_thread(
+                    prepare_panorama_context,
+                    source,
+                    queue.encoder,
+                    PanoramaSample(),
+                    include_policy=bool(settings.policy_path),
+                )
                 await queue.submit_context(owner, preset.title, context, options)
             else:
                 await queue.submit(owner, preset.title, source_chunks(source), options)
@@ -422,7 +428,7 @@ def replay_router(access: DemoSession, templates: Jinja2Templates, assets: Repla
     @router.get("/ambulance")
     async def page(request: Request) -> Response:
         access.require_user(request)
-        sample, camera_settings = AmbulanceSample(), CameraSettings()
+        sample, camera_settings = PanoramaSample(), CameraSettings()
         left = camera_settings.action_degrees[0]
         right = camera_settings.action_degrees[-1]
         views = (
