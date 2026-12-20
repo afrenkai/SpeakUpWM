@@ -1,8 +1,6 @@
 from functools import cached_property
-from pathlib import Path
 import torch
 from beartype import beartype
-from huggingface_hub import snapshot_download
 from jaxtyping import Float32, UInt8, jaxtyped
 from safetensors.torch import load, save
 from torch import Tensor, nn
@@ -12,13 +10,10 @@ from torchao.quantization import (
     quantize_,
 )
 from Demo.backend.comparison import VJepa, forecast_artifact
+from Demo.backend.policy import LivePolicy, forecast_snapshot
 from Demo.backend.schema import DeploymentSettings, ForecastOptions
 from SpeakUp.models.speakup import SpeakUp
 from SpeakUp.utils.hub import SpeakUpConfig
-
-
-def forecast_snapshot(model_path: str, revision: str | None) -> Path:
-    return Path(snapshot_download(model_path, revision=revision, allow_patterns=["config.json", "model.safetensors"]))
 
 
 def cast_fp8_inputs(module: nn.Module, inputs: tuple[Tensor]) -> tuple[Tensor]:
@@ -32,8 +27,6 @@ class ForecastStage:
         snapshot = forecast_snapshot(runtime.model_path, runtime.model_revision)
         config = SpeakUpConfig.from_pretrained(snapshot)
         config.resize(runtime.image_size)
-        config.model["attention_backend"] = "flex_flash"
-        config.encoder["bfloat16"] = True
         self.model = SpeakUp.from_pretrained(snapshot, encoder=config.encoder, model=config.model, strict=True)
         self.model.to(self.device)
         predictor = self.model.predictor
@@ -49,6 +42,19 @@ class ForecastStage:
                     )
                     feed_forward.register_forward_pre_hook(cast_fp8_inputs)
         self.model.eval()
+        self.policy = None
+        self.policy_metadata = {"speakup_action_source": "Visual match"}
+        if runtime.policy_path and runtime.world_path:
+            world = forecast_snapshot(runtime.world_path, runtime.world_revision)
+            policy = forecast_snapshot(runtime.policy_path, runtime.policy_revision)
+            self.policy = LivePolicy(policy, world, self.device)
+            self.policy_metadata = {
+                "world": runtime.world_path,
+                "world_revision": world.name,
+                "policy": runtime.policy_path,
+                "policy_revision": policy.name,
+                "speakup_action_source": "Turn actor policy",
+            }
 
     @cached_property
     def baseline(self) -> VJepa:
@@ -93,6 +99,9 @@ class ForecastStage:
         )
         assert waveform.shape == (1, 4, (config.context_frames + 1) * config.samples_per_frame)
         prediction = self.forecast(frames, waveform, options)
+        if self.policy is not None:
+            policy_frames = observed.get("policy_frames", frames)
+            prediction.update(self.policy.predict(policy_frames, waveform, options.seed, options.compare))
         return save(
             {name: value.cpu().contiguous() for name, value in prediction.items()},
             metadata={
@@ -103,6 +112,6 @@ class ForecastStage:
                 "image_size": str(config.image_size),
                 "seed": str(options.seed),
                 "euler_steps": str(options.steps),
-                "speakup_action_source": "Visual match",
+                **self.policy_metadata,
             },
         )

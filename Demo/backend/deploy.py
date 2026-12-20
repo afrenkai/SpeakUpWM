@@ -85,7 +85,8 @@ with cpu_image.imports():
 
 with gpu_image.imports():
     from Demo.backend.comparison import VJepa
-    from Demo.backend.inference import ForecastStage, forecast_snapshot
+    from Demo.backend.inference import ForecastStage
+    from Demo.backend.policy import forecast_snapshot
     from SpeakUp.models.encoders import JointEncoder
 
 app = modal.App("SpeakUp")
@@ -137,6 +138,9 @@ app.include(gpu_app)
 def warm_cache() -> None:
     runtime = DeploymentSettings.from_environment()
     snapshot = forecast_snapshot(runtime.model_path, runtime.model_revision)
+    if runtime.policy_path and runtime.world_path:
+        forecast_snapshot(runtime.world_path, runtime.world_revision)
+        forecast_snapshot(runtime.policy_path, runtime.policy_revision)
     encoder = HubEncoderConfig.model_validate_json((snapshot / "config.json").read_text()).encoder
     JointEncoder(encoder)
     VJepa.from_hub("cpu", encoder.total_frames, encoder.context_frames)

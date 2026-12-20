@@ -44,31 +44,33 @@ def ambulance_ears(movie: Path, sample: AmbulanceSample, camera_settings: Camera
     return rotate_foa(sound[None], torch.tensor([sample.heading]))[:, :2].contiguous()
 
 
-def prepare_ambulance_forecast(movie: Path, config: EncoderConfig) -> bytes:
+def prepare_ambulance_forecast(movie: Path, config: EncoderConfig, include_policy: bool = False) -> bytes:
     sample = AmbulanceSample()
     camera_settings = CameraSettings(sample_rate=config.sample_rate)
     count = min(round(sample.cutoff * config.video_rate), config.context_frames)
     times = [sample.cutoff - index / config.video_rate for index in reversed(range(count))]
     panoramas = ambulance_camera(movie, sample).get_frames_played_at(seconds=times).data
-    frames = (
-        perspective(
-            panoramas,
-            torch.full((count,), sample.heading),
-            config.image_size,
-            camera_settings.field_of_view_degrees,
+    headings = torch.full((count,), sample.heading)
+
+    def opening(size: int) -> Tensor:
+        frames = (
+            perspective(panoramas, headings, size, camera_settings.field_of_view_degrees)
+            .round()
+            .clamp(0, 255)
+            .to(torch.uint8)
         )
-        .round()
-        .clamp(0, 255)
-        .to(torch.uint8)
-    )
-    lead = frames[:1].expand(config.context_frames - count, -1, -1, -1)
-    frames = torch.cat((lead, frames))[None]
+        lead = frames[:1].expand(config.context_frames - count, -1, -1, -1)
+        return torch.cat((lead, frames))[None]
+
     step = config.samples_per_frame
     samples = config.context_frames * step
     ears = ambulance_ears(movie, sample, camera_settings)[..., -samples:]
     ears = pad(ears, (samples - ears.shape[-1], step))
     waveform = torch.cat((ears, torch.zeros_like(ears)), dim=1)
-    return save({"frames": frames.contiguous(), "waveform": waveform.contiguous()})
+    context = {"frames": opening(config.image_size), "waveform": waveform.contiguous()}
+    if include_policy and config.image_size != camera_settings.image_size:
+        context["policy_frames"] = opening(camera_settings.image_size)
+    return save(context)
 
 
 def save_view(view: Tensor, path: Path) -> None:

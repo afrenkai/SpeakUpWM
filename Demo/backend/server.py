@@ -339,7 +339,7 @@ def demo_router(
         options = ForecastOptions(start=preset.start, steps=preset.steps, seed=preset.seed, compare=True)
         try:
             if name == "ambulance":
-                context = await to_thread(prepare_ambulance_forecast, source, queue.encoder)
+                context = await to_thread(prepare_ambulance_forecast, source, queue.encoder, bool(settings.policy_path))
                 await queue.submit_context(owner, preset.title, context, options)
             else:
                 await queue.submit(owner, preset.title, source_chunks(source), options)
@@ -491,6 +491,7 @@ def latent_panel(
     rgb: UInt8[np.ndarray, "step patch 3"],
     action: int | None = None,
     action_source: str = "Visual match",
+    turn_degrees: float | None = None,
 ) -> LatentPanel:
     steps, patches = rgb.shape[:2]
     grid_size = isqrt(patches)
@@ -515,6 +516,7 @@ def latent_panel(
         "preview_png": preview_png,
         "action": action,
         "action_source": action_source,
+        "turn_degrees": turn_degrees,
     }
 
 
@@ -561,6 +563,11 @@ def load_latent_preview(path: Path, video_rate: int) -> LatentPreview:
                         if mode == ForecastMode.vjepa
                         else metadata.get("speakup_action_source", "Visual match")
                     ),
+                    (
+                        float(artifact.get_tensor(f"{mode}_turn_degrees").item())
+                        if f"{mode}_turn_degrees" in tensors
+                        else None
+                    ),
                 )
                 for mode, title in (
                     (ForecastMode.stereo, "SpeakUp + stereo"),
@@ -572,7 +579,19 @@ def load_latent_preview(path: Path, video_rate: int) -> LatentPreview:
             video = artifact.get_tensor("predicted_video")[0, 0]
             if not video.size or not np.isfinite(video).all():
                 raise ValueError("Invalid video latents.")
-            panels = [latent_panel("Video latents", project_video_rgb(video))]
+            panels = [
+                latent_panel(
+                    "Video latents",
+                    project_video_rgb(video),
+                    int(artifact.get_tensor("stereo_action").item()) if "stereo_action" in tensors else None,
+                    metadata.get("speakup_action_source", "Visual match"),
+                    (
+                        float(artifact.get_tensor("stereo_turn_degrees").item())
+                        if "stereo_turn_degrees" in tensors
+                        else None
+                    ),
+                )
+            ]
         return summarize_latents(
             panels,
             artifact.get_tensor("predicted_audio"),

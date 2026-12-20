@@ -14,8 +14,10 @@ from pydantic import (
     SecretStr,
     ValidationError,
     field_validator,
+    model_validator,
 )
 from SpeakUp.configs.schema import EncoderConfig
+
 
 def normalize_username(value: str) -> str | None:
     """
@@ -75,6 +77,10 @@ class DeploymentSettings(BaseModel):
     model_path: str = "afrenkai/speakup"
     # no slugs for now since ew use hf, so just pass in a link via hf
     model_revision: str | None = None
+    world_path: str | None = None
+    world_revision: str | None = None
+    policy_path: str | None = None
+    policy_revision: str | None = None
     precision: Precision = "bf16"
     image_size: int = Field(default=384, ge=1)
     cache_path: Path = Path("/cache")
@@ -84,6 +90,12 @@ class DeploymentSettings(BaseModel):
     # decided that max size of an av clip can be 256MB, probably way too big but w/e
     max_clip_bytes: int = 32 * 1024 * 1024
 
+    @model_validator(mode="after")
+    def validate_policy_models(self) -> Self:
+        if bool(self.policy_path) != bool(self.world_path):
+            raise ValueError("Set SPEAKUP_POLICY_PATH and SPEAKUP_WORLD_PATH together.")
+        return self
+
     @classmethod
     def from_environment(cls) -> Self:
         return cls.model_validate(
@@ -92,6 +104,10 @@ class DeploymentSettings(BaseModel):
                 for field in (
                     "model_path",
                     "model_revision",
+                    "world_path",
+                    "world_revision",
+                    "policy_path",
+                    "policy_revision",
                     "precision",
                     "image_size",
                 )
@@ -144,6 +160,7 @@ class LatentPanel(TypedDict):
     preview_png: str
     action: int | None
     action_source: str
+    turn_degrees: float | None
 
 
 class LatentPreview(TypedDict):

@@ -37,6 +37,12 @@
           </div>
           {% endif %}
         </div>
+        {% if panel.action is not none %}
+        <p>{{ panel.action_source }} ·
+          {% if panel.turn_degrees is not none %}{{ "%.1f"|format(panel.turn_degrees|abs) }}°{% endif %}
+          {{ {-1: 'left', 0: 'hold', 1: 'right'}[panel.action] }}
+        </p>
+        {% endif %}
       </article>
       {% endfor %}
     </section>
