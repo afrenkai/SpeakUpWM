@@ -1,65 +1,52 @@
 from argparse import ArgumentParser
 from pathlib import Path
-from subprocess import run
-from tempfile import TemporaryDirectory
+from subprocess import check_output
 import torch
 from PIL import Image
 from safetensors.torch import save
 from torch import Tensor
 from torch.nn.functional import pad
-from torchcodec.decoders import AudioDecoder, VideoDecoder
+from torchcodec.decoders import VideoDecoder
 from torchcodec.transforms import Resize
-from Demo.backend.schema import AmbulanceSample, ReplayAssets, TurnBundle
+from Demo.backend.schema import AmbulanceSample, CameraSettings, ReplayAssets
 from SpeakUp.configs.schema import EncoderConfig
-from SpeakUp.stage2.data.panoramic_turn import perspective, rotate_foa
+from SpeakUp.stage2.models.spatial import perspective, rotate_foa
 
 
 def ambulance_camera(movie: Path, sample: AmbulanceSample) -> VideoDecoder:
     return VideoDecoder(movie, seek_mode="exact", transforms=[Resize(sample.panorama_size)])
 
 
-def ambulance_ears(movie: Path, sample: AmbulanceSample, bundle: TurnBundle) -> Tensor:
-    with TemporaryDirectory(prefix="speakup-ambulance-") as directory:
-        reordered = Path(directory) / "ambisonic-wyzx.wav"
-        run(
-            [
-                "ffmpeg",
-                "-v",
-                "error",
-                "-i",
-                str(movie),
-                "-map",
-                "0:a:0",
-                "-af",
-                "pan=4.0|c0=c0|c1=c2|c2=c3|c3=c1",
-                "-c:a",
-                "pcm_f32le",
-                str(reordered),
-            ],
-            check=True,
-        )
-        audio = AudioDecoder(reordered, sample_rate=bundle.sample_rate)
-        sound = audio.get_samples_played_in_range(start_seconds=0.0, stop_seconds=sample.cutoff).data
-    if sound.shape != (4, bundle.sample_rate):
+def ambulance_ears(movie: Path, sample: AmbulanceSample, camera_settings: CameraSettings) -> Tensor:
+    samples = check_output(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            movie,
+            "-map",
+            "0:a:0",
+            "-t",
+            str(sample.cutoff),
+            "-ar",
+            str(camera_settings.sample_rate),
+            "-af",
+            "pan=4.0|c0=c0|c1=c2|c2=c3|c3=c1",
+            "-f",
+            "f32le",
+            "pipe:1",
+        ]
+    )
+    sound = torch.frombuffer(bytearray(samples), dtype=torch.float32).reshape(-1, 4).T
+    if sound.shape != (4, camera_settings.sample_rate):
         raise ValueError("Ambulance replay requires the first second of four-channel Ambisonic audio.")
     return rotate_foa(sound[None], torch.tensor([sample.heading]))[:, :2].contiguous()
 
 
-def prepare_ambulance_observation(movie: Path) -> bytes:
-    sample, bundle = AmbulanceSample(), TurnBundle()
-    panorama = ambulance_camera(movie, sample).get_frames_played_at(seconds=[sample.cutoff]).data
-    frame = perspective(
-        panorama,
-        torch.tensor([sample.heading]),
-        bundle.image_size,
-        bundle.field_of_view_degrees,
-    )
-    return save({"frame": frame.contiguous(), "ears": ambulance_ears(movie, sample, bundle)})
-
-
 def prepare_ambulance_forecast(movie: Path, config: EncoderConfig) -> bytes:
     sample = AmbulanceSample()
-    bundle = TurnBundle(sample_rate=config.sample_rate)
+    camera_settings = CameraSettings(sample_rate=config.sample_rate)
     count = min(round(sample.cutoff * config.video_rate), config.context_frames)
     times = [sample.cutoff - index / config.video_rate for index in reversed(range(count))]
     panoramas = ambulance_camera(movie, sample).get_frames_played_at(seconds=times).data
@@ -68,18 +55,17 @@ def prepare_ambulance_forecast(movie: Path, config: EncoderConfig) -> bytes:
             panoramas,
             torch.full((count,), sample.heading),
             config.image_size,
-            bundle.field_of_view_degrees,
+            camera_settings.field_of_view_degrees,
         )
         .round()
         .clamp(0, 255)
         .to(torch.uint8)
     )
-    # Repeat the opening frame for the missing history and pad the corresponding audio with silence.
     lead = frames[:1].expand(config.context_frames - count, -1, -1, -1)
     frames = torch.cat((lead, frames))[None]
-    step = config.sample_rate // config.video_rate
+    step = config.samples_per_frame
     samples = config.context_frames * step
-    ears = ambulance_ears(movie, sample, bundle)[..., -samples:]
+    ears = ambulance_ears(movie, sample, camera_settings)[..., -samples:]
     ears = pad(ears, (samples - ears.shape[-1], step))
     waveform = torch.cat((ears, torch.zeros_like(ears)), dim=1)
     return save({"frames": frames.contiguous(), "waveform": waveform.contiguous()})
@@ -91,17 +77,19 @@ def save_view(view: Tensor, path: Path) -> None:
 
 
 def prepare_ambulance(movie: Path, assets: ReplayAssets) -> None:
-    sample, bundle = AmbulanceSample(), TurnBundle()
-    angles = torch.tensor(bundle.action_degrees)
+    sample, camera_settings = AmbulanceSample(), CameraSettings()
+    angles = torch.tensor(camera_settings.action_degrees)
     heading = torch.tensor([sample.heading])
     camera = ambulance_camera(movie, sample)
-    panoramas = camera.get_frames_played_at(seconds=[sample.cutoff, sample.cutoff + bundle.forecast_seconds]).data
-    opening = perspective(panoramas[:1], heading, bundle.image_size, bundle.field_of_view_degrees)
+    panoramas = camera.get_frames_played_at(
+        seconds=[sample.cutoff, sample.cutoff + camera_settings.forecast_seconds]
+    ).data
+    opening = perspective(panoramas[:1], heading, camera_settings.image_size, camera_settings.field_of_view_degrees)
     replays = perspective(
         panoramas[1:].expand(len(angles), -1, -1, -1),
         heading + angles,
-        bundle.image_size,
-        bundle.field_of_view_degrees,
+        camera_settings.image_size,
+        camera_settings.field_of_view_degrees,
     )
     assets.directory.mkdir(parents=True, exist_ok=True)
     footage = assets.footage()

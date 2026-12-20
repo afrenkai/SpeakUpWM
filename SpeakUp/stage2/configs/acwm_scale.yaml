@@ -1,0 +1,28 @@
+inherit: [acwm.yaml]
+data:
+  held_out_media_tokens: [RbgxpagCY_c]
+  panorama_recordings: {train: 156}
+  synthetic_sounds: ${oc.env:SPEAKUP_ROOT}/sft/cdit-70000-20261130/benchmark-assets/sounds/1s_all
+  synthetic_scenes: 45000
+  source_clips:
+    sphere360: 180000
+    panorama-train: 90000
+    audioset: 15000
+    kinetics400: 10000
+    d2e: 10000
+    fairplay: 5000
+    greatest_hits: 5000
+    tau_av: 5000
+fit:
+  sources: [sphere360, opencs2, panorama-train, synthetic]
+  observational_sources: [audioset, kinetics400, d2e, fairplay, greatest_hits, tau_av]
+  adapter_only: false
+  learning_rate: 0.00001
+  control_learning_rate: 0.0005
+  action_projection_learning_rate: 0.0001
+  diffusion_head_learning_rate: 0.00003
+  video_projection_learning_rate: null
+  resume: true
+  checkpoint_steps: 1000
+  workers: 4
+training_epochs: 1

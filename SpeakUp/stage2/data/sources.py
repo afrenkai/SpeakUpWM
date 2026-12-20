@@ -1,14 +1,13 @@
 import argparse
 import io
 import json
-from collections import OrderedDict
 from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
 from einops import rearrange
 from numpy.typing import NDArray
-from pyarrow import parquet
+from pyarrow import Table, parquet
 from torch import Tensor
 from torch.nn.functional import pad
 from torch.utils.data import Dataset
@@ -17,11 +16,10 @@ from torchcodec.transforms import Resize
 from SpeakUp.configs.loading import load_run_settings
 from SpeakUp.configs.schema import DatasetConfig, EncoderConfig, PretrainConfig
 from SpeakUp.stage1.clips import AVExample, ClipDataset, key_examples, read_shard_span
-from SpeakUp.stage2.configs.schema import StageTwoConfig, SyntheticAcousticsConfig
-from SpeakUp.stage2.data.latents import game_controls, stage2_controls
-from SpeakUp.stage2.data.panoramic_turn import TurnWindow, perspective, rotate_foa
-from SpeakUp.stage2.data.starss import StarssRecording, choose_recordings, starss_windows
+from SpeakUp.stage2.configs.schema import StageTwoConfig
+from SpeakUp.stage2.data.starss import SourceWindow, StarssRecording, TurnWindow, choose_recordings, starss_windows
 from SpeakUp.stage2.data.synthetic import render_stereo, render_view
+from SpeakUp.stage2.models.spatial import perspective, rotate_foa
 
 
 def open_panorama(video: str | Path, waveform: str | Path, rate: int) -> tuple[VideoDecoder, AudioDecoder]:
@@ -37,37 +35,41 @@ def panorama_clip(
     config: EncoderConfig,
     direction: float,
     settings: StageTwoConfig,
-    group: int,
+    opening_only: bool = False,
 ) -> dict[str, Tensor]:
-    context, future = config.context_frames, settings.data.forecast_steps
+    context, future = config.context_frames, 0 if opening_only else settings.data.forecast_steps
     count = context + future
     rate = config.video_rate
-    step_samples = config.sample_rate // rate
     start = row.cutoff - context / rate
     timestamps = [start + (step + 1) / rate for step in range(count)]
     media = camera.get_frames_played_at(seconds=timestamps).data
     waveform = audio.get_samples_played_in_range(start_seconds=start, stop_seconds=timestamps[-1]).data
-    samples = count * step_samples
+    samples = count * config.samples_per_frame
     if waveform.shape[0] != 4 or abs(waveform.shape[-1] - samples) > 1:
         raise ValueError("The panorama needs one aligned four-channel audio window.")
     padded = pad(waveform, (0, samples - waveform.shape[-1]))
-    commands = torch.tensor([-direction, 0.0, direction], dtype=torch.float32)
-    fractions = (torch.arange(1, future + 1, dtype=torch.float32) / settings.data.turn_steps).clamp(max=1)
-    future_headings = row.heading + commands[:, None] * fractions
+    headings = torch.full((context,), row.heading, dtype=torch.float32)
     opening = perspective(
         media[:context],
-        torch.full((context,), row.heading, dtype=torch.float32),
+        headings,
         config.image_size,
         settings.data.field_of_view_degrees,
     )
+    source = rearrange(padded, "channel (time sample) -> time channel sample", time=count)
+    if opening_only:
+        stereo = rotate_foa(source, headings)
+        stereo[:, 2:] = 0
+        return {"frames": opening, "waveform": rearrange(stereo, "time channel sample -> channel (time sample)")}
+    commands = torch.tensor([-direction, 0.0, direction], dtype=torch.float32)
+    fractions = (torch.arange(1, future + 1, dtype=torch.float32) / settings.data.turn_steps).clamp(max=1)
+    turns = pad(torch.outer(commands, fractions), (context, 0))
+    trajectories = row.heading + turns
     future_views = perspective(
         media[context:].repeat(len(commands), 1, 1, 1),
-        future_headings.flatten(),
+        trajectories[:, context:].flatten(),
         config.image_size,
         settings.data.field_of_view_degrees,
     )
-    trajectories = torch.cat((commands.new_full((len(commands), context), row.heading), future_headings), dim=1)
-    source = rearrange(padded, "channel (time sample) -> time channel sample", time=count)
     waveforms = rotate_foa(source.repeat(len(commands), 1, 1), trajectories.flatten())
     waveforms[:, 2:] = 0
     stereo = rearrange(waveforms, "(branch time) channel sample -> branch channel (time sample)", branch=len(commands))
@@ -78,19 +80,16 @@ def panorama_clip(
         ),
         dim=1,
     )
-    increments = torch.diff(trajectories, dim=1, prepend=trajectories[:, :1])
-    bearing = float("nan") if row.source is None else float(row.source - row.heading)
+    increments = torch.diff(turns, dim=1, prepend=turns[:, :1])
     return {
         "frames": frames,
         "waveform": stereo,
         "actions": increments[..., None],
-        "bearing": torch.full((len(commands),), bearing, dtype=torch.float32),
-        "group": torch.full((len(commands),), group, dtype=torch.int64),
     }
 
 
 def source_examples(
-    name: str, dataset: DatasetConfig, encoder: EncoderConfig, catalogs: dict[str, Path]
+    name: str, dataset: DatasetConfig, encoder: EncoderConfig, catalogs: dict[str, Path], count: int, seed: int
 ) -> list[AVExample]:
     if name in catalogs:
         with catalogs[name].open() as lines:
@@ -99,16 +98,20 @@ def source_examples(
     source = dataset.sources[name]
     table = pd.read_parquet(Path(dataset.durations) / f"{name}_train.parquet")
     seconds = (encoder.total_frames + 1) / encoder.video_rate
-    return key_examples(name, source, table.loc[table.duration >= seconds, "key"].unique().tolist())
+    keys = table.loc[table.duration >= seconds, "key"].drop_duplicates()
+    selected = keys.sample(n=min(len(keys), count), random_state=seed)
+    return key_examples(name, source, selected.tolist())
 
 
-class MediaSource(Dataset[dict[str, Tensor]]):
+class MediaSource(ClipDataset):
 
     def __init__(
         self, name: str, count: int, original: PretrainConfig, settings: StageTwoConfig, encoder: EncoderConfig
     ) -> None:
-        self.name, self.count = name, count
-        examples = source_examples(name, original.data, encoder, settings.data.source_catalogs)
+        self.name, self.settings = name, settings
+        examples = source_examples(
+            name, original.data, encoder, settings.data.source_catalogs, count, settings.fit.seed
+        )
         examples = [
             example
             for example in examples
@@ -116,38 +119,53 @@ class MediaSource(Dataset[dict[str, Tensor]]):
         ]
         if not examples:
             raise ValueError(f"No training recordings available for {name}.")
-        self.examples = examples
         config = original.data.model_copy(update={"clips": count, "mirror_probability": 0.0, "seed": settings.fit.seed})
-        self.dataset = ClipDataset(examples, config, encoder)
-        self.attempts = original.data.attempts
-
-    def __len__(self) -> int:
-        return self.count
+        super().__init__(examples, config, encoder)
 
     def __getitem__(self, index: int) -> dict[str, Tensor]:
-        for attempt in range(self.attempts):
+        for attempt in range(self.config.attempts):
             position = index + attempt * 7919
             example = self.examples[position % len(self.examples)]
-            clip = self.dataset.sample(example, self.dataset.generator(position))
+            clip = self.sample(example, self.generator(position))
             if clip is None:
                 continue
             frames = clip["frames"]
             waveform = clip["waveform"]
             return {"frames": frames, "waveform": waveform, "actions": waveform.new_zeros((frames.shape[0], 1))}
-        raise RuntimeError(f"No readable {self.name} clip after {self.attempts} examples")
+        raise RuntimeError(f"No readable {self.name} clip after {self.config.attempts} examples")
 
 
-class GameSource(Dataset[dict[str, Tensor]]):
+def game_controls(ticks: Table, start: float, frames: int, rate: int, minimum_ticks: int) -> Tensor | None:
+    bins = np.floor((ticks["t"].to_numpy() - start) * rate).astype(np.int64)
+    indices = np.flatnonzero((bins >= 0) & (bins < frames))
+    selected = bins[indices]
+    counts = np.bincount(selected, minlength=frames)
+    if np.any(counts < minimum_ticks) or not ticks["is_alive"].to_numpy()[indices].all():
+        return None
+    held_keys = ticks["active"].take(indices).to_pylist()
+    movement = [
+        (int("forward" in keys) - int("back" in keys), int("move_right" in keys) - int("move_left" in keys))
+        for keys in held_keys
+    ]
+    yaw = -((ticks["delta_yaw"].to_numpy()[indices] + 180) % 360 - 180)
+    pitch = ticks["delta_pitch"].to_numpy()[indices]
+    controls = np.zeros((frames, 4), dtype=np.float32)
+    np.add.at(controls, selected, np.column_stack((yaw, pitch, movement)))
+    controls[:, 2:] /= counts[:, None]
+    return torch.from_numpy(controls)
+
+
+class GameSource(ClipDataset):
 
     def __init__(
         self,
         split: str,
-        count: int,
+        count: int | None,
         original: PretrainConfig,
         settings: StageTwoConfig,
         encoder: EncoderConfig,
     ) -> None:
-        self.split, self.settings, self.encoder = split, settings, encoder
+        self.split, self.settings = split, settings
         source = original.data.sources["opencs2"]
         excluded = {settings.data.held_out_game_match}
         if split == "train":
@@ -166,74 +184,112 @@ class GameSource(Dataset[dict[str, Tensor]]):
         if table.empty:
             raise ValueError(f"No usable OpenCS2 recordings for {split}.")
         self.table = table.reset_index(drop=True)
-        self.count = min(count, len(self.table))
         self.source = source
-        self.dataset = ClipDataset(
-            [],
-            original.data.model_copy(update={"clips": 1, "mirror_probability": 0.0, "seed": settings.fit.seed}),
-            encoder,
+        config = original.data.model_copy(
+            update={
+                "clips": len(table) if count is None else min(count, len(table)),
+                "mirror_probability": 0.0,
+                "seed": settings.fit.seed,
+            }
         )
-        self.attempts = original.data.attempts
-
-    def __len__(self) -> int:
-        return self.count
+        super().__init__([], config, encoder)
 
     def __getitem__(self, index: int) -> dict[str, Tensor]:
         seconds = (self.encoder.total_frames + 1) / self.encoder.video_rate
-        for attempt in range(self.attempts):
+        for attempt in range(self.config.attempts):
             position = index + attempt * 7919
             row = self.table.iloc[position % len(self.table)]
             media = f"{self.source.root}/{row['shard_path']}"
-            raw = read_shard_span(media, row["ticks_offset"], row["ticks_size"])
-            ticks = parquet.read_table(io.BytesIO(raw), columns=["t", "active", "delta_pitch", "delta_yaw", "is_alive"])
+            try:
+                raw = read_shard_span(media, row["ticks_offset"], row["ticks_size"])
+                ticks = parquet.read_table(
+                    io.BytesIO(raw), columns=["t", "active", "delta_pitch", "delta_yaw", "is_alive"]
+                )
+            except (OSError, ValueError):
+                continue
+            if not len(ticks):
+                continue
             stop = min(float(row["duration_s"]) - seconds, float(ticks["t"][-1].as_py()) - seconds)
             if stop <= 0:
                 continue
             random = np.random.default_rng([self.settings.fit.seed, position])
-            start = float(random.uniform(0, stop))
-            controls = game_controls(
-                ticks,
-                start,
-                self.encoder.total_frames,
-                self.encoder.video_rate,
-                self.settings.data.minimum_game_ticks,
-            )
-            if controls is None:
+            for start in random.uniform(0, stop, size=self.config.attempts).tolist():
+                controls = game_controls(
+                    ticks,
+                    start,
+                    self.encoder.total_frames,
+                    self.encoder.video_rate,
+                    self.settings.data.minimum_game_ticks,
+                )
+                if controls is not None:
+                    break
+            else:
                 continue
             example = AVExample(media, "opencs2", media_span=(row["mp4_offset"], row["mp4_size"]))
-            clip = self.dataset.sample(example, torch.Generator(), start=start)
+            try:
+                clip = self.sample(example, torch.Generator(), start=start)
+            except OSError:
+                continue
             if clip is None:
                 continue
-            return {"frames": clip["frames"], "waveform": clip["waveform"], "actions": controls}
-        raise RuntimeError(f"No readable OpenCS2 clip for {self.split} after {self.attempts} examples")
+            return {**clip, "actions": controls}
+        raise RuntimeError(f"No readable OpenCS2 clip for {self.split} after {self.config.attempts} examples")
 
 
-class Sphere360Source(Dataset[dict[str, Tensor]]):
+class TimelineSource(ClipDataset):
+    """Stratify camera openings across train recordings, proportional to playable duration."""
 
-    def __init__(self, count: int, original: PretrainConfig, settings: StageTwoConfig, encoder: EncoderConfig) -> None:
-        examples = source_examples("sphere360", original.data, encoder, settings.data.source_catalogs)
-        examples = [
-            example
-            for example in examples
-            if example.ambisonic_path is not None
-            and not any(token in example.media_path for token in settings.data.held_out_media_tokens)
-        ]
+    def __init__(
+        self, name: str, count: int, original: PretrainConfig, settings: StageTwoConfig, encoder: EncoderConfig
+    ) -> None:
+        data = settings.data
+        self.settings = settings
+        examples = []
+        durations = []
+        minimum = (encoder.total_frames + 1) / encoder.video_rate
+        if name == "sphere360":
+            source = original.data.sources[name]
+            assert source.media and source.ambisonic and original.data.durations
+            table = pd.read_parquet(Path(original.data.durations) / "sphere360_train.parquet")
+            for row in table.itertuples():
+                if row.duration > minimum and not any(token in row.key for token in data.held_out_media_tokens):
+                    examples.append(
+                        AVExample(
+                            source.media.format(key=row.key), name, ambisonic_path=source.ambisonic.format(key=row.key)
+                        )
+                    )
+                    durations.append(row.duration - minimum)
+        else:
+            assert data.panorama_media is not None
+            recordings = choose_recordings(
+                data.panorama_media, "train", data.panorama_recordings["train"], settings.fit.seed
+            )
+            for recording in recordings:
+                camera, audio = open_panorama(recording.video, recording.audio, encoder.sample_rate)
+                duration = min(camera.metadata.end_stream_seconds, float(audio.metadata.duration_seconds))
+                if duration > minimum:
+                    examples.append(AVExample(str(recording.video), name, ambisonic_path=str(recording.audio)))
+                    durations.append(duration - minimum)
         if not examples:
-            raise ValueError("No training recordings available for sphere360.")
-        self.examples, self.count, self.settings, self.encoder = examples, count, settings, encoder
-        self.attempts = original.data.attempts
-
-    def __len__(self) -> int:
-        return self.count
+            raise ValueError(f"No usable panoramas in {name}")
+        boundaries = np.cumsum(durations)
+        self.ends = np.rint(boundaries * count / boundaries[-1]).astype(np.int64)
+        config = original.data.model_copy(update={"clips": count, "seed": settings.fit.seed})
+        super().__init__(examples, config, encoder)
 
     def __getitem__(self, index: int) -> dict[str, Tensor]:
         config = self.encoder
         horizon = self.settings.data.forecast_steps / config.video_rate
-        for attempt in range(self.attempts):
+        for attempt in range(self.config.attempts):
             position = index + attempt * 7919
-            example = self.examples[position % len(self.examples)]
+            slot = position % len(self)
+            recording = int(self.ends.searchsorted(slot, side="right"))
+            first = int(self.ends[recording - 1]) if recording else 0
+            example = self.examples[recording]
             random = np.random.default_rng([self.settings.fit.seed, position])
+            fraction = (slot - first + random.random()) / (self.ends[recording] - first)
             try:
+                assert example.ambisonic_path is not None
                 camera, audio = open_panorama(example.media_path, example.ambisonic_path, config.sample_rate)
                 begin = max(
                     float(camera.metadata.begin_stream_seconds or 0), float(audio.metadata.begin_stream_seconds or 0)
@@ -241,37 +297,36 @@ class Sphere360Source(Dataset[dict[str, Tensor]]):
                 end = min(camera.metadata.end_stream_seconds, float(audio.metadata.duration_seconds))
                 if begin + (config.total_frames + 1) / config.video_rate >= end:
                     continue
-                cutoff = float(random.uniform(begin + config.context_frames / config.video_rate, end - horizon))
-                row = TurnWindow(
-                    "sphere360",
-                    "train",
-                    example.media_path,
-                    example.media_path,
-                    cutoff,
-                    float(random.uniform(-180, 180)),
-                    None,
-                    None,
-                )
+                earliest = begin + config.context_frames / config.video_rate
+                cutoff = float(earliest + fraction * (end - horizon - earliest))
+                row = TurnWindow(cutoff, float(random.uniform(-180, 180)))
                 direction = float(random.uniform(*self.settings.data.training_turn_degrees))
-                return panorama_clip(row, camera, audio, config, direction, self.settings, position)
+                return panorama_clip(row, camera, audio, config, direction, self.settings)
             except (RuntimeError, ValueError, IndexError, OSError):
                 continue
-        raise RuntimeError(f"No readable sphere360 clip after {self.attempts} examples")
+        raise RuntimeError(f"No readable panoramic clip after {self.config.attempts} examples")
 
 
 class PanoramaSource(Dataset[dict[str, Tensor]]):
 
-    def __init__(self, split: str, original: PretrainConfig, settings: StageTwoConfig) -> None:
+    def __init__(
+        self, split: str, encoder: EncoderConfig, settings: StageTwoConfig, *, opening_only: bool = False
+    ) -> None:
         data = settings.data
-        if data.panorama_media is None:
-            raise ValueError("Configure data.panorama_media with the STARSS23 root.")
+        root = data.panorama_media
+        if root is None:
+            raise ValueError("Set data.panorama_media to the STARSS23 directory.")
+        count = data.panorama_recordings[split]
+        if data.turn_steps > data.forecast_steps:
+            raise ValueError("The annotated turn endpoint must fit within the forecast.")
         self.settings = settings
-        self.config = data.encoder_for_forecast(original.encoder)
-        recordings = choose_recordings(data.panorama_media, split, data.panorama_recordings[split], settings.fit.seed)
+        self.config = encoder
+        self.opening_only = opening_only
+        recordings = choose_recordings(root, split, count, settings.fit.seed)
         rooms = {name: index for index, name in enumerate(sorted({entry.group for entry in recordings}))}
         random = np.random.default_rng(settings.fit.seed)
         rate = self.config.video_rate
-        self.cases: list[tuple[StarssRecording, TurnWindow, float, int]] = []
+        self.cases: list[tuple[StarssRecording, SourceWindow, float, int]] = []
         for recording in recordings:
             camera, audio = open_panorama(recording.video, recording.audio, self.config.sample_rate)
             audio_start = float(audio.metadata.begin_stream_seconds or 0)
@@ -292,27 +347,21 @@ class PanoramaSource(Dataset[dict[str, Tensor]]):
                     if split == "train"
                     else data.evaluation_turn_degrees
                 )
-                self.cases.append((recording, row, direction, rooms[row.group]))
+                self.cases.append((recording, row, direction, rooms[recording.group]))
         if not self.cases:
             raise ValueError(f"No stable STARSS23 cues with sufficient context and forecast time for {split}.")
-        self.decoders: OrderedDict[StarssRecording, tuple[VideoDecoder, AudioDecoder]] = OrderedDict()
 
     def __len__(self) -> int:
         return len(self.cases)
 
-    def open_recording(self, recording: StarssRecording) -> tuple[VideoDecoder, AudioDecoder]:
-        if recording in self.decoders:
-            self.decoders.move_to_end(recording)
-        else:
-            self.decoders[recording] = open_panorama(recording.video, recording.audio, self.config.sample_rate)
-            if len(self.decoders) > 8:
-                self.decoders.popitem(last=False)
-        return self.decoders[recording]
-
     def __getitem__(self, index: int) -> dict[str, Tensor]:
         recording, row, direction, group = self.cases[index]
-        camera, audio = self.open_recording(recording)
-        return panorama_clip(row, camera, audio, self.config, direction, self.settings, group)
+        camera, audio = open_panorama(recording.video, recording.audio, self.config.sample_rate)
+        clip = panorama_clip(row, camera, audio, self.config, direction, self.settings, opening_only=self.opening_only)
+        if self.opening_only:
+            clip["endpoint"] = torch.tensor([row.endpoint_bearing, row.endpoint_elevation], dtype=torch.float32)
+        clip["room"] = torch.tensor(group)
+        return clip
 
 
 def load_sounds(path: Path, sample_rate: int) -> tuple[NDArray[np.float32], ...]:
@@ -331,7 +380,6 @@ def synthetic_scene(
     sounds: tuple[NDArray[np.float32], ...],
     config: EncoderConfig,
     settings: StageTwoConfig,
-    acoustics: SyntheticAcousticsConfig,
 ) -> dict[str, Tensor]:
     random = np.random.default_rng([settings.fit.seed, scene_index])
     layout = int(random.integers(2**31))
@@ -350,11 +398,14 @@ def synthetic_scene(
         ]
     )
     frames = rearrange(torch.from_numpy(pixels), "view h w c -> view c h w")
-    samples_per_frame = config.sample_rate // config.video_rate
+    samples_per_frame = config.samples_per_frame
     cue = sounds[int(random.integers(len(sounds)))]
     cue = np.roll(cue, int(random.integers(len(cue))))
     stereo = torch.stack(
-        [render_stereo(cue, pose, bearing, config.sample_rate, samples_per_frame, acoustics) for pose in headings]
+        [
+            render_stereo(cue, pose, bearing, config.sample_rate, samples_per_frame, settings.data.acoustics)
+            for pose in headings
+        ]
     )
     # Interpolation across the first turn must not change the observed audio.
     cutoff = config.context_frames * samples_per_frame
@@ -372,8 +423,6 @@ def synthetic_scene(
     return {
         "frames": frames[indices].float(),
         "waveform": waveform,
-        "bearing": torch.full((3,), bearing),
-        "group": torch.full((3,), scene_index),
         "actions": torch.tensor(commands[..., None], dtype=torch.float32),
     }
 
@@ -381,33 +430,32 @@ def synthetic_scene(
 class SyntheticSource(Dataset[dict[str, Tensor]]):
     def __init__(self, settings: StageTwoConfig, encoder: EncoderConfig) -> None:
         data = settings.data
-        if data.synthetic_scenes is None or data.synthetic_acoustics is None or data.synthetic_sounds is None:
-            raise ValueError("Configure the synthetic scene count, acoustics and sounds.")
+        if data.synthetic_scenes is None or data.synthetic_sounds is None:
+            raise ValueError("Configure the synthetic scene count and sounds.")
         self.count = data.synthetic_scenes
         self.settings, self.encoder = settings, encoder
-        self.acoustics = SyntheticAcousticsConfig.model_validate(
-            load_run_settings(Path(__file__).resolve().parents[1] / "configs" / data.synthetic_acoustics, [])
-        )
         self.sounds = load_sounds(data.synthetic_sounds, encoder.sample_rate)
 
     def __len__(self) -> int:
         return self.count
 
     def __getitem__(self, index: int) -> dict[str, Tensor]:
-        return synthetic_scene(index, self.sounds, self.encoder, self.settings, self.acoustics)
+        return synthetic_scene(index, self.sounds, self.encoder, self.settings)
 
 
 def raw_source(name: str, settings: StageTwoConfig, original: PretrainConfig) -> Dataset[dict[str, Tensor]]:
     encoder = settings.data.encoder_for_forecast(original.encoder)
+    if name == "sphere360" or (name == "panorama-train" and name in settings.data.source_clips):
+        return TimelineSource(name, settings.data.source_clips[name], original, settings, encoder)
     if name.startswith("panorama-"):
-        return PanoramaSource(name.removeprefix("panorama-"), original, settings)
+        return PanoramaSource(name.removeprefix("panorama-"), encoder, settings)
     if name == "synthetic":
         return SyntheticSource(settings, encoder)
-    count = settings.data.source_clips[name]
-    if name == "sphere360":
-        return Sphere360Source(count, original, settings, encoder)
     if name in ("opencs2", "opencs2-test", "opencs2-validation"):
-        return GameSource(name.partition("-")[2] or "train", count, original, settings, encoder)
+        return GameSource(
+            name.partition("-")[2] or "train", settings.data.source_clips.get(name), original, settings, encoder
+        )
+    count = settings.data.source_clips[name]
     if name not in settings.fit.observational_sources:
         raise ValueError(f"Unrecognized controlled source {name}")
     return MediaSource(name, count, original, settings, encoder)
@@ -416,11 +464,10 @@ def raw_source(name: str, settings: StageTwoConfig, original: PretrainConfig) ->
 class StageTwoSource(Dataset[dict[str, Tensor]]):
     """Each item has a branch axis, including single recorded clips."""
 
-    def __init__(self, name: str, settings: StageTwoConfig, *, labels: bool = False) -> None:
+    def __init__(self, name: str, settings: StageTwoConfig) -> None:
         original = PretrainConfig.from_checkpoint(settings.fit.checkpoint)
         self.samples = raw_source(name, settings, original)
         self.known = name not in settings.fit.observational_sources
-        self.labels = labels
         self.controls = settings.fit.recorded_controls
         if not self.known and not self.controls.validity_flag:
             raise ValueError("Observational sources require control validity flags.")
@@ -434,14 +481,14 @@ class StageTwoSource(Dataset[dict[str, Tensor]]):
         if frames.ndim == 4:
             frames, waveform, actions = frames[None], waveform[None], actions[None]
         width = self.controls.buttons + len(self.controls.axis_scales)
-        packed = stage2_controls(actions, width, self.known)
-        batch = {
-            "frames": frames,
-            "waveform": waveform,
-            "actions": packed if self.controls.validity_flag else packed[..., 1:],
-        }
-        if self.labels:
-            batch.update(bearing=clip["bearing"][0], group=clip["group"][0])
+        if actions.shape[-1] > width:
+            raise ValueError(f"Expected at most {width} control axes, got {actions.shape[-1]}.")
+        packed = pad(actions, (int(self.controls.validity_flag), width - actions.shape[-1]))
+        if self.controls.validity_flag:
+            packed[..., 0] = self.known
+        batch = {"frames": frames, "waveform": waveform, "actions": packed}
+        if "room" in clip:
+            batch["room"] = clip["room"]
         return batch
 
 
@@ -454,16 +501,10 @@ def command_line() -> None:
     panorama.add_argument("split", choices=("train", "validation", "test"))
     media = commands.add_parser("media")
     media.add_argument("source")
-    commands.add_parser("synthetic")
+    commands.add_parser("synthetic").set_defaults(source="synthetic")
     args = parser.parse_args()
     settings = StageTwoConfig.model_validate(load_run_settings(args.config, []))
-    match args.kind:
-        case "panorama":
-            name = f"panorama-{args.split}"
-        case "media":
-            name = args.source
-        case "synthetic":
-            name = "synthetic"
+    name = f"panorama-{args.split}" if args.kind == "panorama" else args.source
     dataset = StageTwoSource(name, settings)
     print(name, len(dataset), {key: tuple(value.shape) for key, value in dataset[args.index].items()})
 

@@ -1,0 +1,14 @@
+inherit: [../../stage2/configs/acwm.yaml]
+policy:
+  output: ${oc.env:SPEAKUP_STAGE2}/policy
+  hidden_size: 128
+  history_steps: 6
+  preview_dropout: 0.25
+  learning_rate: 0.0003
+  batch_size: 4
+  warmup_steps: 96
+  grpo_steps: 128
+  group_size: 16
+  exploration_std: 0.65
+  clip_ratio: 0.2
+  updates_per_group: 2

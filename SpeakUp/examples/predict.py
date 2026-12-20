@@ -1,37 +1,29 @@
 import argparse
 import json
 from collections.abc import Iterator
-from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING
 import torch
 from einops import rearrange, repeat
 from safetensors.torch import save_file
 from torch import Tensor
-from transformers import AutoConfig, AutoModel
-from SpeakUp.configs.schema import EncoderConfig, WorldModelConfig
+from SpeakUp.models.speakup import SpeakUp
 from SpeakUp.utils.example_read import ClipReader
-
-if TYPE_CHECKING:
-    from SpeakUp.utils.hub import SpeakUpModel
+from SpeakUp.utils.hub import SpeakUpConfig
 
 
-def load_forecast_model(location: str, image_size: int | None) -> "SpeakUpModel":
+def load_forecast_model(location: str, image_size: int | None) -> SpeakUp:
     if image_size is None:
-        return AutoModel.from_pretrained(location, trust_remote_code=True)
+        return SpeakUp.from_pretrained(location, strict=True)
 
-    config = AutoConfig.from_pretrained(location, trust_remote_code=True)
-    encoder = EncoderConfig.model_validate(config.encoder)
-    predictor = WorldModelConfig.model_validate(config.model)
-    config.encoder = {**config.encoder, "image_size": image_size}
-    config.model = {**config.model, "spatial_grid": predictor.grid_for_image_size(encoder, image_size)}
-    return AutoModel.from_pretrained(location, trust_remote_code=True, config=config)
+    config = SpeakUpConfig.from_pretrained(location)
+    config.resize(image_size)
+    return SpeakUp.from_pretrained(location, encoder=config.encoder, model=config.model, strict=True)
 
 
 @torch.no_grad()
 def rollout(
-    model: "SpeakUpModel",
+    model: SpeakUp,
     context_video: Tensor,
     context_audio: Tensor,
     horizon: int,
@@ -46,33 +38,23 @@ def rollout(
         raise ValueError("The horizon, block size, futures, and solver steps must be positive.")
     if context_video.shape[1] != context or context_audio.shape[:2] != context_video.shape[:2]:
         raise ValueError("Pass exactly the configured context steps in both modalities.")
-    video_history, audio_history = context_video, context_audio
+    video_history, audio_history = (
+        repeat(history, "batch ... -> (batch future) ...", future=futures) for history in (context_video, context_audio)
+    )
     for block, start in enumerate(range(0, horizon, block_size)):
-        if block == 0:
-            video, audio = model.generate(video_history, audio_history, futures, steps, seed)
-            video_history, audio_history = (
-                repeat(history, "batch time ... -> batch future time ...", future=futures)
-                for history in (video_history, audio_history)
-            )
-        else:
-            flat_video, flat_audio = (
-                rearrange(history, "batch future time ... -> (batch future) time ...")
-                for history in (video_history, audio_history)
-            )
-            draws = model.generate(flat_video, flat_audio, 1, steps, seed + block)
-            video, audio = (
-                rearrange(draw, "(batch future) 1 time ... -> batch future time ...", future=futures) for draw in draws
-            )
+        video, audio = model.generate(video_history, audio_history, 1, steps, seed + block)
         length = min(block_size, horizon - start)
-        yield video[:, :, :length], audio[:, :, :length]
-        video_history, audio_history = (
-            torch.cat((history, drawn), dim=2)[:, :, -context:]
-            for history, drawn in ((video_history, video), (audio_history, audio))
+        predicted_video, predicted_audio = (
+            rearrange(draw[:, :, :length], "(batch future) 1 time ... -> batch future time ...", future=futures)
+            for draw in (video, audio)
         )
+        yield predicted_video, predicted_audio
+        video_history = torch.cat((video_history, video[:, 0]), dim=1)[:, -context:]
+        audio_history = torch.cat((audio_history, audio[:, 0]), dim=1)[:, -context:]
 
 
 def forecast_window(
-    model: "SpeakUpModel",
+    model: SpeakUp,
     clip: ClipReader,
     device: torch.device,
     start: float,
@@ -85,8 +67,7 @@ def forecast_window(
     frames, waveform = clip.read(start, model.encoder_config.total_frames)
     video, audio = model.encode(frames.to(device), waveform.to(device))
     context = model.encoder_config.context_frames
-    precision = torch.autocast("cuda", dtype=torch.bfloat16) if bfloat16 and device.type == "cuda" else nullcontext()
-    with precision:
+    with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bfloat16 and device.type == "cuda"):
         predicted_video, predicted_audio = model.generate(
             video[:, :context], audio[:, :context], futures=futures, steps=steps, seed=seed
         )
@@ -109,9 +90,9 @@ def save_latents(path: Path, latents: dict[str, Tensor], metadata: dict[str, str
 
 
 def run_long_clip(
-    model: "SpeakUpModel",
+    model: SpeakUp,
     clip: ClipReader,
-    output: Path,
+    output: Path | None,
     device: torch.device,
     *,
     start: float,
@@ -127,7 +108,6 @@ def run_long_clip(
     block_size = config.total_frames - context
     if block_size < 1:
         raise ValueError("Use a model with a positive forecast window.")
-    output.mkdir(parents=True, exist_ok=True)
     mode = "scan" if horizon is None else "generate"
     report: dict[str, object] = {
         "mode": mode,
@@ -153,7 +133,7 @@ def run_long_clip(
                     **errors,
                 }
             )
-            if save_windows:
+            if save_windows and output is not None:
                 save_latents(
                     output / f"{index:05d}.safetensors",
                     {name: tensor for name, tensor in latents.items() if name.startswith("predicted_")},
@@ -167,27 +147,30 @@ def run_long_clip(
             rollout(model, video, audio[:, :context], horizon, futures=futures, steps=steps, seed=seed)
         ):
             length = prediction.shape[2]
-            name = f"{index:05d}.safetensors"
-            save_latents(
-                output / name,
-                {"predicted_video": prediction, "predicted_audio": soundtrack},
-                {"seed": str(seed + index), "generated_start_step": str(offset), "video_rate": str(config.video_rate)},
-            )
-            records.append(
-                {
-                    "file": name,
-                    "start_step": offset,
-                    "steps": length,
-                    "video_shape": list(prediction.shape),
-                    "audio_shape": list(soundtrack.shape),
-                }
-            )
+            record: dict[str, object] = {
+                "start_step": offset,
+                "steps": length,
+                "video_shape": list(prediction.shape),
+                "audio_shape": list(soundtrack.shape),
+            }
+            if output is not None:
+                name = f"{index:05d}.safetensors"
+                save_latents(
+                    output / name,
+                    {"predicted_video": prediction, "predicted_audio": soundtrack},
+                    {
+                        "seed": str(seed + index),
+                        "generated_start_step": str(offset),
+                        "video_rate": str(config.video_rate),
+                    },
+                )
+                record["file"] = name
+            records.append(record)
             offset += length
     if not records:
         raise ValueError("No complete prediction windows fit at this start time.")
     report["windows" if horizon is None else "blocks"] = records
-    (output / "manifest.json").write_text(json.dumps(report, indent=2))
-    print(f"{mode}: wrote {len(records)} blocks to {output}", flush=True)
+    print(json.dumps(report, indent=2), flush=True)
 
 
 if __name__ == "__main__":
@@ -197,7 +180,9 @@ if __name__ == "__main__":
     mode.add_argument("--scan", action="store_true", help="Forecast from successive observed windows.")
     mode.add_argument("--horizon", type=int, help="Generate this many future steps from one observed window.")
     parser.add_argument(
-        "--output", type=Path, help="Save a window to a safetensors file or long results to a directory."
+        "--output",
+        type=Path,
+        help="Save a single forecast to a file or --horizon and --save-windows blocks to a directory.",
     )
     parser.add_argument("--start", type=float, default=0.0, help="Clip start in seconds.")
     parser.add_argument("--steps", type=int, default=8, help="Euler steps per forecast.")
@@ -209,8 +194,10 @@ if __name__ == "__main__":
     parser.add_argument("--image-size", type=int, help="Override the square encoder input size and patch grid.")
     args = parser.parse_args()
     long_mode = args.scan or args.horizon is not None
-    if long_mode and args.output is None:
-        parser.error("Set --output to a directory for --scan or --horizon.")
+    if args.save_windows and not args.scan:
+        parser.error("Use --save-windows with --scan.")
+    if args.save_windows and args.output is None:
+        parser.error("Set --output to a directory for --save-windows.")
     if min(args.steps, args.futures) < 1 or (args.horizon is not None and args.horizon < 1):
         parser.error("Steps, futures, and the generation horizon must be positive.")
     seed = args.seed if args.seed is not None else (67 if long_mode else 0)

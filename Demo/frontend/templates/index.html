@@ -60,7 +60,7 @@
       </form>
     </section>
     {% include "runs.html" %}
-    <footer><small>Model {{ model }}{% if has_policy %} · Stage 2 inspection policy{% endif %} · {{ forecast_image_size }} × {{ forecast_image_size }} px forecast input</small></footer>
+    <footer><small>Model {{ model }} · {{ forecast_image_size }} × {{ forecast_image_size }} px forecast input</small></footer>
     {% else %}
     <h2>{{ "Create a demo account" if registration else "Sign in to the demo" }}</h2>
     {% if registration == "taken" %}
