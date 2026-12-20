@@ -15,9 +15,14 @@ from torch.utils.data import Dataset
 from torchcodec.decoders import AudioDecoder, VideoDecoder
 from torchcodec.transforms import Resize
 from SpeakUp.configs.loading import load_run_settings
-from SpeakUp.configs.schema import DatasetConfig, EncoderConfig, PretrainConfig
+from SpeakUp.configs.schema import (
+    DatasetConfig,
+    EncoderConfig,
+    PretrainConfig,
+    StageTwoConfig,
+    SyntheticAcousticsConfig,
+)
 from SpeakUp.stage1.clips import AVExample, ClipDataset, key_examples, read_shard_span
-from SpeakUp.configs.schema import StageTwoConfig, SyntheticAcousticsConfig
 from SpeakUp.stage2.data.latents import game_controls, stage2_controls
 from SpeakUp.stage2.data.panoramic_turn import TurnWindow, perspective, rotate_foa
 from SpeakUp.stage2.data.starss import StarssRecording, choose_recordings, starss_windows

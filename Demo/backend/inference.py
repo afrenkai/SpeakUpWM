@@ -24,9 +24,8 @@ from Demo.backend.schema import (
     ReplayJob,
     TurnBundle,
 )
-from SpeakUp.configs.schema import EncoderConfig, WorldModelConfig
+from SpeakUp.configs.schema import EncoderConfig, TransitionConfig, WorldModelConfig
 from SpeakUp.models.world_model import Attention, AttentionContext
-from SpeakUp.configs.schema import TransitionConfig
 from SpeakUp.stage2.models.transition import InspectionPolicy
 from SpeakUp.utils.hub import SpeakUpModel
 from SpeakUp.utils.hub_types import SpeakUpConfig

@@ -5,10 +5,9 @@ import torch
 from einops import rearrange
 from torch import Tensor
 from torch.utils.data import ConcatDataset, DataLoader, RandomSampler
-from SpeakUp.configs.schema import EncoderConfig, PretrainConfig
-from SpeakUp.models.encoders import JointEncoder, LatentNormalization
 from SpeakUp.configs.policy import PolicyConfig, PolicyInput
-from SpeakUp.configs.schema import TransitionConfig
+from SpeakUp.configs.schema import EncoderConfig, PretrainConfig, TransitionConfig
+from SpeakUp.models.encoders import JointEncoder, LatentNormalization
 from SpeakUp.stage2.data.latents import encode_latents
 from SpeakUp.stage2.data.sources import StageTwoSource
 from SpeakUp.stage2.models.spatial import angular_distance, pool_grid

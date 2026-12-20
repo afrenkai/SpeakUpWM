@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 from typing import Literal, Self
-from pydantic import BaseModel, ConfigDict, PositiveFloat, PositiveInt
+from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, PositiveInt
 
 
 class Schema(BaseModel):
