@@ -8,9 +8,8 @@ from jaxtyping import Float, Integer, jaxtyped
 from safetensors.torch import load_model
 from torch import Tensor, nn
 from torch.nn import functional
-from SpeakUp.configs.schema import EncoderConfig
-from SpeakUp.stage2.configs.policy import PanoramaPolicyConfig
-from SpeakUp.stage2.configs.schema import TransitionConfig, TransitionModelConfig
+from SpeakUp.configs.policy import PanoramaPolicyConfig
+from SpeakUp.configs.schema import EncoderConfig, TransitionConfig, TransitionModelConfig
 from SpeakUp.stage2.models.spatial import CameraRotation, ProjectedView, pool_grid
 
 

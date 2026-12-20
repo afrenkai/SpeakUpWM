@@ -32,8 +32,8 @@ def source_image(image: modal.Image, project: Path, environment: dict[str, str])
             ignore=~modal.FilePatternMatcher("schema.py"),
         )
         .add_local_file(
-            project / "SpeakUp" / "stage2" / "configs" / "schema.py",
-            "/opt/speakup/SpeakUp/stage2/configs/schema.py",
+            project / "SpeakUp" / "configs" / "schema.py",
+            "/opt/speakup/SpeakUp/configs/schema.py",
         )
         .add_local_file(
             project / "SpeakUp" / "stage2" / "data" / "panoramic_turn.py",
@@ -132,7 +132,7 @@ def gpu_image_for(project: Path, settings: DeploymentSettings, environment: dict
         .add_local_dir(
             project / "SpeakUp" / "stage2",
             "/opt/speakup/SpeakUp/stage2",
-            ignore=~modal.FilePatternMatcher("configs/policy.py", "models/spatial.py", "models/transition.py"),
+            ignore=~modal.FilePatternMatcher("models/spatial.py", "models/transition.py"),
         )
         .add_local_dir(
             project / "SpeakUp" / "models",

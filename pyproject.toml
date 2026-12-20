@@ -54,8 +54,7 @@ include = ["SpeakUp*", "Demo*"]
 namespaces = true
 
 [tool.setuptools.package-data]
-"SpeakUp.stage1" = ["configs/*.yaml", "configs/**/*.yaml"]
-"SpeakUp.stage2.configs" = ["*.yaml"]
+"SpeakUp.configs" = ["*.yaml", "**/*.yaml"]
 
 [tool.black]
 line-length = 120

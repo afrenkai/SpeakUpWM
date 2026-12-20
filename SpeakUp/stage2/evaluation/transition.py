@@ -11,10 +11,9 @@ from jaxtyping import Float, Shaped, jaxtyped
 from safetensors.torch import load_model
 from torch import Tensor
 from SpeakUp.configs.loading import load_run_settings
-from SpeakUp.configs.schema import PretrainConfig
+from SpeakUp.configs.schema import PretrainConfig, StageTwoConfig, TransitionConfig
 from SpeakUp.models.speakup import SpeakUp
 from SpeakUp.models.world_model import sample
-from SpeakUp.stage2.configs.schema import StageTwoConfig, TransitionConfig
 from SpeakUp.stage2.data.latents import encode_latents
 from SpeakUp.stage2.data.sources import StageTwoSource
 from SpeakUp.stage2.evaluation.bootstrap import cluster_bootstrap
