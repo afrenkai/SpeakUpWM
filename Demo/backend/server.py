@@ -490,7 +490,7 @@ def latent_panel(
     title: str,
     rgb: UInt8[np.ndarray, "step patch 3"],
     action: int | None = None,
-    action_source: str = "Visual match",
+    action_source: str | None = None,
     turn_degrees: float | None = None,
 ) -> LatentPanel:
     steps, patches = rgb.shape[:2]
@@ -553,22 +553,8 @@ def load_latent_preview(path: Path, video_rate: int) -> LatentPreview:
         metadata = artifact.metadata() or {}
         tensors = artifact.keys()
         if "stereo_rgb" in tensors:
-            panels = [
-                latent_panel(
-                    title,
-                    artifact.get_tensor(f"{mode}_rgb"),
-                    int(artifact.get_tensor(f"{mode}_action").item()),
-                    (
-                        "Visual match"
-                        if mode == ForecastMode.vjepa
-                        else metadata.get("speakup_action_source", "Visual match")
-                    ),
-                    (
-                        float(artifact.get_tensor(f"{mode}_turn_degrees").item())
-                        if f"{mode}_turn_degrees" in tensors
-                        else None
-                    ),
-                )
+            views = [
+                (mode, title, artifact.get_tensor(f"{mode}_rgb"))
                 for mode, title in (
                     (ForecastMode.stereo, "SpeakUp + stereo"),
                     (ForecastMode.muted, "SpeakUp · audio masked"),
@@ -579,19 +565,22 @@ def load_latent_preview(path: Path, video_rate: int) -> LatentPreview:
             video = artifact.get_tensor("predicted_video")[0, 0]
             if not video.size or not np.isfinite(video).all():
                 raise ValueError("Invalid video latents.")
-            panels = [
+            views = [(ForecastMode.stereo, "Video latents", project_video_rgb(video))]
+
+        panels = []
+        for mode, title, rgb in views:
+            if mode == ForecastMode.vjepa or f"{mode}_turn_degrees" not in tensors:
+                panels.append(latent_panel(title, rgb))
+                continue
+            panels.append(
                 latent_panel(
-                    "Video latents",
-                    project_video_rgb(video),
-                    int(artifact.get_tensor("stereo_action").item()) if "stereo_action" in tensors else None,
-                    metadata.get("speakup_action_source", "Visual match"),
-                    (
-                        float(artifact.get_tensor("stereo_turn_degrees").item())
-                        if "stereo_turn_degrees" in tensors
-                        else None
-                    ),
+                    title,
+                    rgb,
+                    int(artifact.get_tensor(f"{mode}_action").item()),
+                    metadata["speakup_action_source"],
+                    float(artifact.get_tensor(f"{mode}_turn_degrees").item()),
                 )
-            ]
+            )
         return summarize_latents(
             panels,
             artifact.get_tensor("predicted_audio"),

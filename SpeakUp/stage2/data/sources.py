@@ -105,7 +105,6 @@ def source_examples(
 
 
 class MediaSource(ClipDataset):
-
     def __init__(
         self, name: str, count: int, original: PretrainConfig, settings: StageTwoConfig, encoder: EncoderConfig
     ) -> None:
@@ -157,7 +156,6 @@ def game_controls(ticks: Table, start: float, frames: int, rate: int, minimum_ti
 
 
 class GameSource(ClipDataset):
-
     def __init__(
         self,
         split: str,
@@ -238,8 +236,6 @@ class GameSource(ClipDataset):
 
 
 class TimelineSource(ClipDataset):
-    """Stratify camera openings across train recordings, proportional to playable duration."""
-
     def __init__(
         self, name: str, count: int, original: PretrainConfig, settings: StageTwoConfig, encoder: EncoderConfig
     ) -> None:
@@ -309,7 +305,6 @@ class TimelineSource(ClipDataset):
 
 
 class PanoramaSource(Dataset[dict[str, Tensor]]):
-
     def __init__(
         self, split: str, encoder: EncoderConfig, settings: StageTwoConfig, *, opening_only: bool = False
     ) -> None:
@@ -463,8 +458,6 @@ def raw_source(name: str, settings: StageTwoConfig, original: PretrainConfig) ->
 
 
 class StageTwoSource(Dataset[dict[str, Tensor]]):
-    """Each item has a branch axis, including single recorded clips."""
-
     def __init__(self, name: str, settings: StageTwoConfig) -> None:
         original = PretrainConfig.from_checkpoint(settings.fit.checkpoint)
         self.samples = raw_source(name, settings, original)

@@ -15,7 +15,37 @@ from SpeakUp.models.schema import EncoderConfig
 
 @jaxtyped(typechecker=beartype)
 def gcc_phat(cross: Complex[Tensor, "*batch frequency"], samples: int, lag: int) -> Float[Tensor, "*batch delay"]:
-    correlation = torch.fft.irfft(cross / cross.abs().clamp_min(1e-8), n=samples)
+    """
+    calcs the generalized cross-corr w/phase transform (gcc-phat).
+    According to wikipedia and a friend who works in electrical engineering,
+    you use it to figure out how big the "delay" is between 2 signals in
+    the time domain.
+
+    @param: cross: Complex valued tensor of (packed) batch x frequency which represents the
+            cross-spectrum of 2 signals, where C(f) = X(f)Y*(f)
+    @param samples: length of ifft
+    @param lag max (and min) absolute delay in the samples themselves
+
+    sample code for getting estimated delay:
+    corr = gcc_phat(cross, samples, lag)
+    delay = corr.argmax(dim=-1) - lag
+    delay_sec = delay/sr # would need to inherit sr from a larger cfg
+
+    Returns:
+        float tensor of shape (packed) batch, 2 * lag + 1 for both ends of the "spectrum" (pun not intended)
+    """
+    # get rid of mag but keep as much phase info as possible.
+    # figured it's extra work to pass an eps param, so using 1e-9 as a placeholder to avoid
+    # div by 0 here
+    phat_norm = cross / cross.abs().clamp_min(1e-9)
+    # irfft allows us to convert from complex to real cross-corr, which means that
+    # peaks in this func mean more of a "delay" between signals
+    correlation = torch.fft.irfft(phat_norm, n=samples)
+    # I use the arange to pick delays from - to + lag (inclusive). Something like meshgrid or
+    # linspace could also have worked but lazy and don't want to read the docs.
+    # FFT cross-corr goes in a circle, so you can negative index (meaning negative delays would
+    # go to the end of the tensor)
+
     return correlation[..., torch.arange(-lag, lag + 1, device=cross.device)]
 
 

@@ -20,10 +20,10 @@ def preview_turns(
     model: SpeakUp,
     video: Float[Tensor, "scene context patch feature"],
     audio: Float[Tensor, "scene context sound"],
-    settings: StageTwoConfig,
+    policy: StageTwoConfig,
     generator: torch.Generator,
 ) -> Float[Tensor, "scene 3 patch feature"]:
-    data = settings.data
+    data = policy.data
     controls = model.predictor.control_settings
     assert controls is not None
     width = int(controls.validity_flag) + controls.buttons + len(controls.axis_scales)
@@ -48,7 +48,7 @@ def preview_turns(
             shared_noise(audio),
             video.repeat_interleave(3, dim=0),
             model.mask_context_audio(audio).repeat_interleave(3, dim=0),
-            settings.evaluation.euler_steps,
+            policy.evaluation.euler_steps,
             model.objective_config.time_shift,
             target_controls=rearrange(actions, "scene turn ... -> (scene turn) ..."),
             context_controls=history.repeat_interleave(3, dim=0),
@@ -64,15 +64,15 @@ class TurnActor(nn.Module):
             config = (checkpoint.metadata() or {}).get("config")
         if config is None:
             config = weights.with_name("config.json").read_text()
-        settings = PolicyRun.model_validate_json(config)
-        actor = cls(encoder, settings.policy)
+        policy = PolicyRun.model_validate_json(config)
+        actor = cls(encoder, policy.policy)
         load_model(actor, weights)
-        return actor.eval(), settings
+        return actor.eval(), policy
 
-    def __init__(self, encoder: EncoderConfig, settings: PolicyConfig) -> None:
+    def __init__(self, encoder: EncoderConfig, policy: PolicyConfig) -> None:
         super().__init__()
-        hidden = settings.hidden_size
-        self.history = settings.history_steps
+        hidden = policy.hidden_size
+        self.history = policy.history_steps
         self.sound = nn.Linear(encoder.audio_channels * encoder.audio_dimension, hidden)
         self.vision = nn.Linear(encoder.video_dimension, hidden, bias=False)
         self.readout = nn.Sequential(

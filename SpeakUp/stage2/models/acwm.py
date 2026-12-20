@@ -9,8 +9,6 @@ from SpeakUp.stage2.models.spatial import pairwise_mae
 
 
 class LowRankProjection(nn.Module):
-    """LoRA with alpha equal to rank, folded into the frozen projection at inference."""
-
     def __init__(self, projection: nn.Linear, rank: int) -> None:
         super().__init__()
         self.base = projection.requires_grad_(False)
@@ -43,7 +41,6 @@ class ActionConditionedTraining(SpeakUp):
         return outputs
 
     def rank_turns(self, video: Tensor, audio: Tensor, controls: Tensor, triplets: Tensor) -> Tensor:
-        """One differentiable Euler step from identical noise and history for each sibling turn."""
         boundary = self.context_steps
         openings = triplets[:, 0]
         branches = triplets.flatten()

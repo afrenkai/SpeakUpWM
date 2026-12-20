@@ -5,12 +5,12 @@ import torch
 from beartype import beartype
 from einops import rearrange, reduce
 from huggingface_hub.constants import HF_HUB_OFFLINE
-from jaxtyping import Float, Float32, UInt8, jaxtyped
+from jaxtyping import Float, UInt8, jaxtyped
 from torch import Tensor, nn
 from torch.nn import functional
 from torchvision.transforms.functional import normalize
-from Demo.backend.schema import CameraSettings, ForecastMode, ForecastOptions
-from SpeakUp.stage2.models.spatial import resize_grid, yaw_views
+from Demo.backend.schema import ForecastMode, ForecastOptions
+from SpeakUp.stage2.models.spatial import resize_grid
 
 if TYPE_CHECKING:
     from SpeakUp.models.speakup import SpeakUp
@@ -56,31 +56,6 @@ class VJepa:
         )
 
 
-@jaxtyped(typechecker=beartype)
-def visual_action(
-    opening: Float32[Tensor, "patch feature"],
-    future: Float32[Tensor, "step patch feature"],
-    rate: float,
-) -> int:
-    settings = CameraSettings()
-    index = min(max(0, round(settings.forecast_seconds * rate) - 1), len(future) - 1)
-    target = future[index]
-    grid = isqrt(len(opening))
-    angles = opening.new_tensor(settings.action_degrees)
-    interior = opening.new_zeros((grid, grid))
-    interior[1:-1, 1:-1] = 1
-    patches = torch.cat((opening, interior.reshape(-1, 1)), dim=-1)
-    views = yaw_views(patches, angles, settings.field_of_view_degrees)
-    overlap = views[..., -1] > 0.999
-    gain = functional.cosine_similarity(views[..., :-1], target[None], dim=-1) - functional.cosine_similarity(
-        opening, target, dim=-1
-    )
-    scores = (gain * overlap).sum(dim=-1) / overlap.sum(dim=-1).clamp_min(1)
-    hold = settings.action_degrees.index(0.0)
-    best = int(scores.argmax()) if scores.max() > scores[hold] else hold
-    return int(angles[best].sign().item())
-
-
 def comparison_views(
     context: Tensor,
     stereo: Tensor,
@@ -88,7 +63,6 @@ def comparison_views(
     reference: Tensor,
     forecast: Tensor,
     tubelet: int,
-    rate: int,
 ) -> dict[str, Tensor]:
     flattened = context.flatten(0, 1)
     indices = torch.linspace(0, len(flattened) - 1, min(256, len(flattened)), device=context.device).long()
@@ -109,16 +83,15 @@ def comparison_views(
     coefficients = torch.linalg.solve(samples.T @ samples + penalties, samples.T @ (targets - targets_mean))
     vjepa_rgb = ((forecast - origin) @ coefficients + targets_mean).repeat_interleave(tubelet, dim=0)[: len(stereo)]
 
-    comparison = {}
-    for mode, colors, opening, future, video_rate in (
-        (ForecastMode.stereo, stereo_rgb, context[-1], stereo, float(rate)),
-        (ForecastMode.muted, muted_rgb, context[-1], muted, float(rate)),
-        (ForecastMode.vjepa, vjepa_rgb, reference[-1], forecast, rate / tubelet),
-    ):
-        spread = (high - low).clamp_min(torch.finfo(colors.dtype).eps)
-        comparison[f"{mode}_rgb"] = (((colors - low) / spread).clamp(0, 1) * 255).round().to(torch.uint8)
-        comparison[f"{mode}_action"] = torch.tensor(visual_action(opening, future, video_rate))
-    return comparison
+    spread = (high - low).clamp_min(torch.finfo(observed.dtype).eps)
+    return {
+        f"{mode}_rgb": (((colors - low) / spread).clamp(0, 1) * 255).round().to(torch.uint8)
+        for mode, colors in (
+            (ForecastMode.stereo, stereo_rgb),
+            (ForecastMode.muted, muted_rgb),
+            (ForecastMode.vjepa, vjepa_rgb),
+        )
+    }
 
 
 @torch.inference_mode()
@@ -165,6 +138,5 @@ def forecast_artifact(
             reference,
             prediction,
             baseline.predictor.tubelet_size,
-            config.video_rate,
         ),
     }

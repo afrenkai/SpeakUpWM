@@ -159,7 +159,7 @@ class LatentPanel(TypedDict):
     frame_count: int
     preview_png: str
     action: int | None
-    action_source: str
+    action_source: str | None
     turn_degrees: float | None
 
 

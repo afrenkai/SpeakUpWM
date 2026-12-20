@@ -36,6 +36,32 @@ def export(model: SpeakUp, folder: Path, model_card: Path | None = None) -> None
         (folder / "README.md").write_bytes(model_card.read_bytes())
 
 
+def upload_stage1(
+    source: str,
+    folder: Path,
+    repository: str,
+    dry_run: bool,
+    training_checkpoint: bool = False,
+    model_card: Path | None = None,
+) -> None:
+    if training_checkpoint:
+        checkpoint = Path(source)
+        model = SpeakUp.from_config(ModelSettings.from_checkpoint(checkpoint))
+        missing, unexpected = load_model(model, checkpoint / "model.safetensors", strict=False)
+        if unexpected or any(not name.startswith("encoder.") for name in missing):
+            raise ValueError(f"Invalid training checkpoint. Missing {missing}, unexpected {unexpected}.")
+    else:
+        model = SpeakUp.from_pretrained(source, strict=True)
+    export(model, folder, model_card)
+    if dry_run:
+        print(f"Saved {folder}")
+        return
+    api = HfApi()
+    api.create_repo(repository, private=True, exist_ok=True)
+    files = ["config.json", "README.md", "model.safetensors", "hub.py"]
+    print(api.upload_folder(repo_id=repository, folder_path=folder, allow_patterns=files).commit_url)
+
+
 def upload_stage2(arguments: list[str]) -> None:
     parser = argparse.ArgumentParser(allow_abbrev=False, description="Upload a Stage 2 fit using hf upload.")
     parser.add_argument("repo_id")
@@ -53,7 +79,7 @@ def upload_stage2(arguments: list[str]) -> None:
 
 
 def upload_stage3(arguments: list[str]) -> None:
-    parser = argparse.ArgumentParser(description="Publish the turn actor policy separately from its world model.")
+    parser = argparse.ArgumentParser(description="Publish the turn actor policy.")
     parser.add_argument("repo_id")
     parser.add_argument("run", type=Path, help="Directory containing fit/ and policy/")
     parser.add_argument("--output", type=Path, help="Save the policy locally before upload.")
@@ -98,33 +124,8 @@ def upload_stage3(arguments: list[str]) -> None:
     print(commit.oid)
 
 
-def upload_stage1(
-    source: str,
-    folder: Path,
-    repository: str,
-    dry_run: bool,
-    training_checkpoint: bool = False,
-    model_card: Path | None = None,
-) -> None:
-    if training_checkpoint:
-        checkpoint = Path(source)
-        model = SpeakUp.from_config(ModelSettings.from_checkpoint(checkpoint))
-        missing, unexpected = load_model(model, checkpoint / "model.safetensors", strict=False)
-        if unexpected or any(not name.startswith("encoder.") for name in missing):
-            raise ValueError(f"Invalid training checkpoint. Missing {missing}, unexpected {unexpected}.")
-    else:
-        model = SpeakUp.from_pretrained(source, strict=True)
-    export(model, folder, model_card)
-    if dry_run:
-        print(f"Saved {folder}")
-        return
-    api = HfApi()
-    api.create_repo(repository, private=True, exist_ok=True)
-    files = ["config.json", "README.md", "model.safetensors", "hub.py"]
-    print(api.upload_folder(repo_id=repository, folder_path=folder, allow_patterns=files).commit_url)
-
-
 if __name__ == "__main__":
+    # holy trenches lololol
     if sys.argv[1:2] == ["stage3"]:
         upload_stage3(sys.argv[2:])
         sys.exit()

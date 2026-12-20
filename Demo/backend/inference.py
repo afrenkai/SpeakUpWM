@@ -43,7 +43,7 @@ class ForecastStage:
                     feed_forward.register_forward_pre_hook(cast_fp8_inputs)
         self.model.eval()
         self.policy = None
-        self.policy_metadata = {"speakup_action_source": "Visual match"}
+        self.policy_metadata: dict[str, str] = {}
         if runtime.policy_path and runtime.world_path:
             world = forecast_snapshot(runtime.world_path, runtime.world_revision)
             policy = forecast_snapshot(runtime.policy_path, runtime.policy_revision)
