@@ -10,4 +10,4 @@
 #SBATCH --output=%x_%j.log
 set -e
 source slurm/environment.sh dotenv
-uv run --extra "$SPEAKUP_EXTRA" torchrun --standalone --nproc_per_node "$SLURM_GPUS_ON_NODE" -m SpeakUp.stage1.pretrain "${CONFIG:-SpeakUp/configs/pretrain.yaml}"
+uv run --extra "$SPEAKUP_EXTRA" torchrun --standalone --nproc_per_node "$SLURM_GPUS_ON_NODE" -m SpeakUp.stage1.pretrain "${CONFIG:-SpeakUp/configs/stage_1/pretrain.yaml}"

@@ -10,4 +10,4 @@
 #SBATCH --output=%x_%j.log
 set -e
 source slurm/environment.sh dotenv
-uv run --extra "$SPEAKUP_EXTRA" -m "SpeakUp.stage2.evaluation.$MODULE" $ARGUMENTS
+uv run --extra "$SPEAKUP_EXTRA" -m SpeakUp.stage2.evaluation.forecast "$@"

@@ -30,6 +30,4 @@ fit:
   seed: 67
 evaluation:
   euler_steps: 1
-  fit_width: 128
-  move_cost: 0.05
   bootstrap_draws: 1500

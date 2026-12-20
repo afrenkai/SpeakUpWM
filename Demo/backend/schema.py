@@ -14,12 +14,22 @@ from pydantic import (
     SecretStr,
     ValidationError,
     field_validator,
+    model_validator,
 )
-from SpeakUp.configs.schema import EncoderConfig
+from SpeakUp.models.schema import EncoderConfig
 
 
-# lololol
 def normalize_username(value: str) -> str | None:
+    """
+    not sure how to handle this, pretty stupid but for unames pre-uuid
+    need it to be alphanum and alphanum with a couple special chars of length
+    3 to 63.
+
+    @param value: String which is the user's entered username
+
+    Returns:
+        lowercased and whitespace removed username iff it matches the regex.
+    """
     cleaned = value.strip().lower()
     return cleaned if fullmatch(r"[a-z0-9][a-z0-9_.-]{2,63}", cleaned) else None
 
@@ -65,15 +75,26 @@ type Precision = Literal["bf16", "fp8"]
 
 class DeploymentSettings(BaseModel):
     model_path: str = "afrenkai/speakup"
+    # no slugs for now since ew use hf, so just pass in a link via hf
     model_revision: str | None = None
+    world_path: str | None = None
+    world_revision: str | None = None
+    policy_path: str | None = None
+    policy_revision: str | None = None
     precision: Precision = "bf16"
     image_size: int = Field(default=384, ge=1)
-    policy_path: Path | None = None
     cache_path: Path = Path("/cache")
     cache_volume: str = "speakup-cache"
     data_path: Path = Path("/data")
     data_volume: str = "speakup-demo-data"
+    # decided that max size of an av clip can be 256MB, probably way too big but w/e
     max_clip_bytes: int = 32 * 1024 * 1024
+
+    @model_validator(mode="after")
+    def validate_policy_models(self) -> Self:
+        if bool(self.policy_path) != bool(self.world_path):
+            raise ValueError("Set SPEAKUP_POLICY_PATH and SPEAKUP_WORLD_PATH together.")
+        return self
 
     @classmethod
     def from_environment(cls) -> Self:
@@ -83,9 +104,12 @@ class DeploymentSettings(BaseModel):
                 for field in (
                     "model_path",
                     "model_revision",
+                    "world_path",
+                    "world_revision",
+                    "policy_path",
+                    "policy_revision",
                     "precision",
                     "image_size",
-                    "policy_path",
                 )
                 if (name := f"SPEAKUP_{field.upper()}") in os.environ
             }
@@ -104,28 +128,7 @@ class ForecastSubmission(NamedTuple):
     start: float
 
 
-class InferenceJob(BaseModel):
-    directory: Path
-
-    @property
-    def context_path(self) -> Path:
-        return self.directory / "context.safetensors"
-
-    @property
-    def output_path(self) -> Path:
-        return self.directory / "forecast.safetensors"
-
-
-class ForecastJob(InferenceJob):
-    options: ForecastOptions
-
-
-class ReplayJob(InferenceJob):
-    kind: Literal["ambulance"] = "ambulance"
-
-
 class ForecastWorker(Protocol):
-
     async def prepare(self, clip: bytes, start: float | None, encoder: EncoderConfig) -> tuple[bytes, float] | str: ...
 
     async def submit(self, context: bytes, options: ForecastOptions) -> str: ...
@@ -157,6 +160,7 @@ class LatentPanel(TypedDict):
     preview_png: str
     action: int | None
     action_source: str
+    turn_degrees: float | None
 
 
 class LatentPreview(TypedDict):
@@ -171,53 +175,18 @@ class HubEncoderConfig(BaseModel):
     encoder: EncoderConfig
 
 
-class ReplayMode(StrEnum):
-    stereo = "stereo"
-    video_only = "video_only"
-    mono = "mono"
-    muted_stereo = "muted_stereo"
-    swapped = "swapped"
-
-
-class TurnBundle(BaseModel):
-    base_model: str = "afrenkai/speakup"
-    patch_grid: tuple[int, int] = (16, 16)
-    video_width: int = 768
-    audio_width: int = 2304
-    head_width: int = 128
+class CameraSettings(BaseModel):
     image_size: int = 256
     field_of_view_degrees: float = 76.0
     action_degrees: tuple[float, float, float] = (-48.0, 0.0, 48.0)
     sample_rate: int = 48000
-    context_seconds: float = 1.0
     forecast_seconds: float = 0.4
 
 
 class AmbulanceSample(BaseModel):
-    bundle_repo: str = "afrenkai/speakup-real-av-turn-67"
     cutoff: float = 1.0
     heading: float = 0.0
     panorama_size: tuple[int, int] = (360, 720)
-
-
-class ReplayDecision(BaseModel):
-    mode: ReplayMode
-    yaw: float
-    logits: tuple[float, float, float]
-
-
-class ReplayStatus(BaseModel):
-    state: Literal["ready", "pending", "complete", "failed"]
-    decisions: tuple[ReplayDecision, ...] = ()
-    candidate_shape: tuple[int, int, int, int] | None = None
-
-
-class ReplayWorker(Protocol):
-    async def prepare_replay(self, movie: Path) -> bytes: ...
-    async def submit_replay(self, context: bytes) -> str: ...
-    async def result(self, call_id: str) -> bytes | None: ...
-    async def cancel(self, call_id: str) -> None: ...
-    async def commit(self) -> None: ...
 
 
 class PlaybackPreset(BaseModel):
@@ -236,19 +205,17 @@ class ReplayAssets(BaseModel):
 
     def footage(self) -> Mapping[str, Path]:
         return {
-            name: self.directory / filename
-            for name, filename in (
-                ("ambulance", "ambulance.mp4"),
-                ("top-hut", "top-hut.mp4"),
-                ("ambulance-latent-comparison", "ambulance-demo.mp4"),
-                ("hut-latent-stream", "top-hut-latent-stream.mp4"),
-                ("hut-demo", "top-hut-pov.mp4"),
-                ("ambulance-demo", "RbgxpagCY_c_2.mp4"),
-                ("opening", "opening.webp"),
-                ("left", "left.webp"),
-                ("center", "center.webp"),
-                ("right", "right.webp"),
-            )
+            "ambulance": self.directory / "ambulance.mp4",
+            "ambulance-policy": self.directory / "ambulance-policy.mp4",
+            "top-hut": self.directory / "top-hut.mp4",
+            "ambulance-latent-comparison": self.directory / "ambulance-demo.mp4",
+            "hut-latent-stream": self.directory / "top-hut-latent-stream.mp4",
+            "hut-demo": self.directory / "top-hut-pov.mp4",
+            "ambulance-demo": self.directory / "RbgxpagCY_c_2.mp4",
+            "opening": self.directory / "opening.webp",
+            "left": self.directory / "left.webp",
+            "center": self.directory / "center.webp",
+            "right": self.directory / "right.webp",
         }
 
     def hut(self) -> PlaybackPreset:

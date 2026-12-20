@@ -1,0 +1,11 @@
+inherit: [stage2.yaml]
+data:
+  cases_per_recording: {train: 24, validation: 3}
+fit:
+  recorded_controls: {buttons: 0, axis_scales: [2.816, 2.816, 1.0, 1.0], validity_flag: true}
+  batch_size: 1
+  accumulation_steps: 2
+  workers: 2
+  context_audio_dropout: 0.25
+  ranking_weight: 0.1
+  ranking_temperature: 0.05

@@ -3,15 +3,21 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"historyCacheSize":0}'>
   <title>Recorded comparisons · SpeakUp</title>
   <link rel="stylesheet" href="/static/demo.css">
-  <script defer src="/static/htmx.min.js"></script>
 </head>
-<body hx-headers='{{ {"X-CSRF-Token": csrf}|tojson }}' hx-history="false">
+<body>
   <main>
     <nav aria-label="Forecast navigation"><a href="/">Back to forecasts</a></nav>
     <h1>Recorded comparisons</h1>
+    {% if policy_replay %}
+    <section>
+      <h2>Which way should the camera turn?</h2>
+      <p>The policy uses one second of video and sound plus three action-conditioned forecasts.
+        Both camera views come from the same 360° recording.</p>
+      <video controls playsinline preload="metadata" src="/replays/footage/ambulance-policy"></video>
+    </section>
+    {% endif %}
     {% for name, title in comparisons.items() %}
     <section>
       <h2>{{ title }} latent comparison</h2>
@@ -21,10 +27,9 @@
     {% endfor %}
     <section>
       <h2>360° ambulance replay</h2>
-      <p>Listen to the first second and compare which way the camera turns under each audio condition.</p>
+      <p>Listen to the first second, then compare the recorded views below.</p>
       <video controls playsinline preload="metadata" src="/replays/footage/ambulance"></video>
     </section>
-    {% include "replay_status.html" %}
     <section>
       <h2>Recorded camera views</h2>
       <p>The camera starts centered at {{ "%.1f"|format(cutoff) }} s. The three options show the recording at

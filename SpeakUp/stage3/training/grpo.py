@@ -1,0 +1,39 @@
+import torch
+from beartype import beartype
+from jaxtyping import Float, jaxtyped
+from torch import Tensor
+from torch.distributions import Normal
+from SpeakUp.configs.stage_3.stage_3_schema import PolicyRun
+from SpeakUp.stage2.models.spatial import in_view
+
+
+@torch.no_grad()
+@jaxtyped(typechecker=beartype)
+def sample_turns(
+    mean: Float[Tensor, "scene"],  # noqa: F821
+    endpoint: Float[Tensor, "scene 2"],
+    settings: PolicyRun,
+) -> tuple[Tensor, Tensor, Tensor]:
+    policy = settings.policy
+    distribution = Normal(mean[:, None], policy.exploration_std)
+    samples = mean[:, None] + policy.exploration_std * torch.randn(len(mean), policy.group_size, device=mean.device)
+    yaw = samples.tanh() * settings.data.training_turn_degrees[1]
+    rewards = in_view(yaw, endpoint, settings.data.field_of_view_degrees)
+    deviation, average = torch.std_mean(rewards, dim=1, correction=0, keepdim=True)
+    advantages = (rewards - average) / deviation.clamp_min(1e-6)
+    return samples, distribution.log_prob(samples), advantages
+
+
+@jaxtyped(typechecker=beartype)
+def clipped_loss(
+    mean: Float[Tensor, "scene"],  # noqa: F821
+    samples: Float[Tensor, "scene sample"],
+    old_log_probs: Float[Tensor, "scene sample"],
+    advantages: Float[Tensor, "scene sample"],
+    exploration_std: float,
+    clip_ratio: float,
+) -> Tensor:
+    current = Normal(mean[:, None], exploration_std).log_prob(samples)
+    ratio = (current - old_log_probs).exp()
+    clipped = ratio.clamp(1 - clip_ratio, 1 + clip_ratio)
+    return -torch.minimum(ratio * advantages, clipped * advantages).mean()
