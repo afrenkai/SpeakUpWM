@@ -4,14 +4,14 @@ from pathlib import Path
 from torch import Tensor
 from torchcodec.decoders import AudioDecoder, VideoDecoder
 from torchcodec.transforms import Resize
-from SpeakUp.configs.schema import EncoderConfig
+from SpeakUp.models.schema import EncoderConfig
 
 
 class ClipReader:
-    def __init__(self, path: Path, config: EncoderConfig) -> None:
+    def __init__(self, source: Path | bytes, config: EncoderConfig) -> None:
         self.config = config
-        self.video = VideoDecoder(str(path), transforms=[Resize((config.image_size, config.image_size))])
-        self.audio = AudioDecoder(str(path), sample_rate=config.sample_rate, num_channels=2)
+        self.video = VideoDecoder(source, transforms=[Resize((config.image_size, config.image_size))])
+        self.audio = AudioDecoder(source, sample_rate=config.sample_rate, num_channels=2)
         self.video_end = self.video.metadata.end_stream_seconds
         audio_duration = self.audio.metadata.duration_seconds
         audio_start = self.audio.metadata.begin_stream_seconds or 0.0

@@ -8,7 +8,8 @@ else
 fi
 export SPEAKUP_ROOT=${SPEAKUP_ROOT:-/scratch/afrenk/speakup}
 export PATH="$HOME/.local/bin:$PATH"
-export LD_LIBRARY_PATH="$(dirname "$(dirname "$(command -v ffmpeg)")")/lib:${LD_LIBRARY_PATH:-}"
+ffmpeg_prefix=$(dirname "$(dirname "$(command -v ffmpeg)")")
+export LD_LIBRARY_PATH="$ffmpeg_prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export HF_HOME=/scratch/afrenk/huggingface UV_CACHE_DIR=/scratch/afrenk/uv_cache
 export PYTHONUNBUFFERED=1 OMP_NUM_THREADS=4
 

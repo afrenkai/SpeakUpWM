@@ -62,18 +62,12 @@ def rotate_foa(
 
 
 @jaxtyped(typechecker=beartype)
-def yaw_views(
-    patches: Float[Tensor, "patch feature"],
-    headings: Float[Tensor, "view"],  # noqa: F821
+def in_view(
+    yaw: Float[Tensor, "scene sample"],
+    endpoint: Float[Tensor, "scene 2"],
     field_of_view: float,
-) -> Float[Tensor, "view patch feature"]:
-    side = isqrt(len(patches))
-    extent = tan(radians(field_of_view) / 2)
-    horizontal, vertical = camera_rays(side, side).to(patches.device).unbind(-1)
-    yaw = headings.to(horizontal).deg2rad()[:, None, None]
-    depth = yaw.cos() - horizontal * extent * yaw.sin()
-    rotated = horizontal * yaw.cos() + yaw.sin() / extent
-    grid = torch.stack((rotated, vertical.expand_as(rotated)), dim=-1) / depth.clamp_min(1e-4)[..., None]
-    source = rearrange(patches.float(), "(row col) feature -> 1 feature row col", row=side)
-    samples = functional.grid_sample(source, grid.flatten(1, 2)[None], padding_mode="border", align_corners=False)
-    return rearrange(samples.to(patches), "1 feature view patch -> view patch feature")
+) -> Float[Tensor, "scene sample"]:
+    relative = (endpoint[:, :1] - yaw + 180) % 360 - 180
+    half = field_of_view / 2
+    vertical_limit = relative.deg2rad().cos() * yaw.new_tensor(half).deg2rad().tan()
+    return ((relative.abs() <= half) & (endpoint[:, 1:].deg2rad().tan().abs() <= vertical_limit)).float()

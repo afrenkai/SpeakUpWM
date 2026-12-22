@@ -19,9 +19,7 @@
     </label>
 
     {% if latents.panels|length > 1 %}
-    <p>Shared color scale fitted on the observed clip.
-      {% if latents.panels[0].action_source == "Inspection policy" %}SpeakUp uses the inspection policy. V-JEPA uses visual matching.{% endif %}
-    </p>
+    <p>All panels use the same color scale fitted on the observed clip.</p>
     {% endif %}
     <section class="{% if latents.panels|length > 1 %}latent-panels{% endif %}">
       {% for panel in latents.panels %}
@@ -39,6 +37,12 @@
           </div>
           {% endif %}
         </div>
+        {% if panel.action is not none %}
+        <p>{{ panel.action_source }} ·
+          {% if panel.turn_degrees is not none %}{{ "%.1f"|format(panel.turn_degrees|abs) }}°{% endif %}
+          {{ {-1: 'left', 0: 'hold', 1: 'right'}[panel.action] }}
+        </p>
+        {% endif %}
       </article>
       {% endfor %}
     </section>

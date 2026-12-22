@@ -92,7 +92,7 @@ def save_latents(path: Path, latents: dict[str, Tensor], metadata: dict[str, str
 def run_long_clip(
     model: SpeakUp,
     clip: ClipReader,
-    output: Path,
+    output: Path | None,
     device: torch.device,
     *,
     start: float,
@@ -108,7 +108,6 @@ def run_long_clip(
     block_size = config.total_frames - context
     if block_size < 1:
         raise ValueError("Use a model with a positive forecast window.")
-    output.mkdir(parents=True, exist_ok=True)
     mode = "scan" if horizon is None else "generate"
     report: dict[str, object] = {
         "mode": mode,
@@ -134,7 +133,7 @@ def run_long_clip(
                     **errors,
                 }
             )
-            if save_windows:
+            if save_windows and output is not None:
                 save_latents(
                     output / f"{index:05d}.safetensors",
                     {name: tensor for name, tensor in latents.items() if name.startswith("predicted_")},
@@ -148,27 +147,30 @@ def run_long_clip(
             rollout(model, video, audio[:, :context], horizon, futures=futures, steps=steps, seed=seed)
         ):
             length = prediction.shape[2]
-            name = f"{index:05d}.safetensors"
-            save_latents(
-                output / name,
-                {"predicted_video": prediction, "predicted_audio": soundtrack},
-                {"seed": str(seed + index), "generated_start_step": str(offset), "video_rate": str(config.video_rate)},
-            )
-            records.append(
-                {
-                    "file": name,
-                    "start_step": offset,
-                    "steps": length,
-                    "video_shape": list(prediction.shape),
-                    "audio_shape": list(soundtrack.shape),
-                }
-            )
+            record: dict[str, object] = {
+                "start_step": offset,
+                "steps": length,
+                "video_shape": list(prediction.shape),
+                "audio_shape": list(soundtrack.shape),
+            }
+            if output is not None:
+                name = f"{index:05d}.safetensors"
+                save_latents(
+                    output / name,
+                    {"predicted_video": prediction, "predicted_audio": soundtrack},
+                    {
+                        "seed": str(seed + index),
+                        "generated_start_step": str(offset),
+                        "video_rate": str(config.video_rate),
+                    },
+                )
+                record["file"] = name
+            records.append(record)
             offset += length
     if not records:
         raise ValueError("No complete prediction windows fit at this start time.")
     report["windows" if horizon is None else "blocks"] = records
-    (output / "manifest.json").write_text(json.dumps(report, indent=2))
-    print(f"{mode}: wrote {len(records)} blocks to {output}", flush=True)
+    print(json.dumps(report, indent=2), flush=True)
 
 
 if __name__ == "__main__":
@@ -178,7 +180,9 @@ if __name__ == "__main__":
     mode.add_argument("--scan", action="store_true", help="Forecast from successive observed windows.")
     mode.add_argument("--horizon", type=int, help="Generate this many future steps from one observed window.")
     parser.add_argument(
-        "--output", type=Path, help="Save a window to a safetensors file or long results to a directory."
+        "--output",
+        type=Path,
+        help="Save a single forecast to a file or --horizon and --save-windows blocks to a directory.",
     )
     parser.add_argument("--start", type=float, default=0.0, help="Clip start in seconds.")
     parser.add_argument("--steps", type=int, default=8, help="Euler steps per forecast.")
@@ -190,8 +194,10 @@ if __name__ == "__main__":
     parser.add_argument("--image-size", type=int, help="Override the square encoder input size and patch grid.")
     args = parser.parse_args()
     long_mode = args.scan or args.horizon is not None
-    if long_mode and args.output is None:
-        parser.error("Set --output to a directory for --scan or --horizon.")
+    if args.save_windows and not args.scan:
+        parser.error("Use --save-windows with --scan.")
+    if args.save_windows and args.output is None:
+        parser.error("Set --output to a directory for --save-windows.")
     if min(args.steps, args.futures) < 1 or (args.horizon is not None and args.horizon < 1):
         parser.error("Steps, futures, and the generation horizon must be positive.")
     seed = args.seed if args.seed is not None else (67 if long_mode else 0)

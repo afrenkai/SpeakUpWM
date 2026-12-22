@@ -54,7 +54,13 @@ class SpeakUp(nn.Module, PyTorchModelHubMixin, library_name="speakup"):
     def from_stage2_checkpoint(cls, directory: Path, checkpoint: Path | None = None) -> Self:
         weights = directory / "model.safetensors"
         if weights.is_file():
-            model = cls.from_config(ModelSettings.from_checkpoint(directory))
+            config = directory / "config.json"
+            settings = (
+                ModelSettings.model_validate_json(config.read_text())
+                if config.is_file()
+                else ModelSettings.from_checkpoint(directory)
+            )
+            model = cls.from_config(settings)
             load_model(model, weights)
             return model.eval()
 
@@ -65,6 +71,7 @@ class SpeakUp(nn.Module, PyTorchModelHubMixin, library_name="speakup"):
         model.load_control_adapter(directory)
         return model.eval()
 
+    @torch.no_grad()
     def load_control_adapter(self, directory: Path) -> None:
         adapter_weights = directory / "stage2.safetensors"
         if adapter_weights.is_file():
@@ -73,6 +80,12 @@ class SpeakUp(nn.Module, PyTorchModelHubMixin, library_name="speakup"):
             projection = self.predictor.diffusion_head.video_output.output_projection
             expected = adapter.state_dict(prefix="predictor.control_adapter.")
             expected.update(projection.state_dict(prefix="predictor.diffusion_head.video_output.output_projection."))
+            projections = self.predictor.attention_projections()
+            if any(key.endswith(".down.weight") for key in updates):
+                for name, layer in projections.items():
+                    down = updates.pop(f"{name}.down.weight")
+                    up = updates.pop(f"{name}.up.weight")
+                    layer.weight.addmm_(up.to(layer.weight), down.to(layer.weight))
             if updates.keys() != expected.keys():
                 raise ValueError(f"Unexpected Stage 2 parameters in {adapter_weights}: {sorted(updates)}")
             self.load_state_dict(updates, strict=False)

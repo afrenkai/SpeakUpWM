@@ -8,9 +8,9 @@ from beartype import beartype
 from jaxtyping import Float, jaxtyped
 from torch import Tensor
 from SpeakUp.configs.loading import load_run_settings
+from SpeakUp.configs.stage_2.stage_2_schema import StageTwoConfig
 from SpeakUp.models.speakup import SpeakUp
 from SpeakUp.models.world_model import sample_flow
-from SpeakUp.stage2.configs.schema import StageTwoConfig
 from SpeakUp.stage2.data.sources import StageTwoSource
 from SpeakUp.stage2.evaluation.bootstrap import cluster_bootstrap
 from SpeakUp.stage2.models.spatial import pairwise_mae
@@ -128,31 +128,25 @@ def evaluate_game_goals(model: SpeakUp, dataset: StageTwoSource, settings: Stage
     }
 
 
-def evaluate_stage2(settings: StageTwoConfig, output: Path | None = None) -> None:
+def evaluate_stage2(settings: StageTwoConfig, split: str = "test") -> None:
     fitted = settings.fit.output
     model = SpeakUp.from_stage2_checkpoint(fitted, settings.fit.checkpoint).cuda()
     results = {
         "seed": settings.fit.seed,
         "euler_steps": settings.evaluation.euler_steps,
-        "panorama": evaluate_panorama(model, StageTwoSource("panorama-test", settings), settings),
+        "panorama": evaluate_panorama(model, StageTwoSource(f"panorama-{split}", settings), settings),
     }
-    if "opencs2-test" in settings.data.source_clips:
+    if split == "test" and "opencs2-test" in settings.data.source_clips:
         native = StageTwoSource("opencs2-test", settings)
         results["ordinary_gameplay"] = evaluate_game_goals(model, native, settings)
-    write_report(results, output if output is not None else fitted / "held-out-results.json")
-
-
-def write_report(results: dict[str, object], output: Path) -> None:
-    report = json.dumps(results, indent=2) + "\n"
-    output.write_text(report)
-    print(report, flush=True)
+    print(json.dumps(results, indent=2), flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Evaluate the action-conditioned DiT on held-out recordings.")
     parser.add_argument("config", type=Path)
     parser.add_argument("overrides", nargs="*")
-    parser.add_argument("--output", type=Path)
+    parser.add_argument("--split", choices=["validation", "test"], default="test")
     args = parser.parse_args()
     settings = StageTwoConfig.model_validate(load_run_settings(args.config, args.overrides))
-    evaluate_stage2(settings, args.output)
+    evaluate_stage2(settings, args.split)

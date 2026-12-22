@@ -13,7 +13,8 @@ from torch.utils.data import DataLoader, Dataset
 from torchcodec.decoders import AudioDecoder, VideoDecoder
 from torchcodec.transforms import Resize
 from SpeakUp.configs.loading import load_run_settings
-from SpeakUp.configs.schema import DatasetConfig, EncoderConfig, PretrainConfig, SourceConfig
+from SpeakUp.configs.stage_1.stage_1_schema import DatasetConfig, PretrainConfig, SourceConfig
+from SpeakUp.models.schema import EncoderConfig
 
 
 @dataclass(frozen=True)

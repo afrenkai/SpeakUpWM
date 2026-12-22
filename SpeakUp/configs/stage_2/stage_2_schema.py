@@ -13,14 +13,22 @@ class FineTuneConfig(Schema):
     recorded_controls: RecordedControlsConfig
     context_audio: Literal["stereo", "muted"] = "stereo"
     adapter_only: bool = False
+    attention_rank: PositiveInt | None = None
+    attention_learning_rate: PositiveFloat = 1e-4
     context_audio_dropout: float = Field(default=0.0, ge=0.0, le=1.0)
+    ranking_weight: float = Field(default=0.0, ge=0.0)
+    ranking_temperature: PositiveFloat = 0.05
     audio_time_shift: PositiveFloat | None = None
     learning_rate: PositiveFloat = 2e-5
+    control_learning_rate: PositiveFloat | None = None
+    action_projection_learning_rate: PositiveFloat | None = None
+    diffusion_head_learning_rate: PositiveFloat | None = None
     video_projection_learning_rate: PositiveFloat | None = None
     batch_size: PositiveInt = 1
     accumulation_steps: PositiveInt = 8
     max_steps: PositiveInt = 1000
     checkpoint_steps: PositiveInt = 250
+    recompile_limit: PositiveInt = 16
     resume: bool = False
     workers: int = 2
     seed: int = 0

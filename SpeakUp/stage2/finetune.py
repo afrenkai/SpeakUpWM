@@ -2,21 +2,28 @@ import argparse
 import os
 from math import ceil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import torch
 from safetensors.torch import save_file, save_model
 from torch import Tensor, nn
+from torch.compiler import config as compiler_config
 from torch.utils.data import ConcatDataset, Dataset
 from transformers import Trainer, TrainingArguments
 from transformers.trainer_utils import get_last_checkpoint
 from SpeakUp.configs.loading import load_run_settings
-from SpeakUp.configs.schema import PretrainConfig
+from SpeakUp.configs.stage_1.stage_1_schema import PretrainConfig
+from SpeakUp.configs.stage_2.stage_2_schema import FineTuneConfig, StageTwoConfig
 from SpeakUp.models.speakup import SpeakUp
-from SpeakUp.stage2.configs.schema import FineTuneConfig, StageTwoConfig
 from SpeakUp.stage2.data.sources import StageTwoSource
+from SpeakUp.stage2.models.acwm import ActionConditionedTraining, LowRankProjection
 
 
 def flatten_branches(rows: list[dict[str, Tensor]]) -> dict[str, Tensor]:
-    return {key: torch.cat([row[key] for row in rows]) for key in ("frames", "waveform", "actions")}
+    counts = torch.tensor([len(row["actions"]) for row in rows])
+    starts = (counts.cumsum(0) - counts)[counts == 3]
+    batch = {key: torch.cat([row[key] for row in rows]) for key in ("frames", "waveform", "actions")}
+    batch["triplets"] = starts[:, None] + torch.arange(3)
+    return batch
 
 
 class StreamingTrainer(Trainer):
@@ -34,36 +41,72 @@ class StreamingTrainer(Trainer):
             video, audio = self.model.normalizer(video, audio)
             if model.training and self.context_audio_dropout:
                 keep = torch.rand(audio.shape[0], 1, 1, device=audio.device) >= self.context_audio_dropout
+                siblings = inputs["triplets"]
+                keep[siblings] = keep[siblings[:, :1]]
                 audio[:, : self.model.context_steps] *= keep
-        outputs = model(video, audio, inputs["actions"])
+        outputs = model(video, audio, inputs["actions"], inputs["triplets"])
         return (outputs["loss"], outputs) if return_outputs else outputs["loss"]
 
 
-def configure_adapter(
+def full_optimizer(model: SpeakUp, settings: FineTuneConfig) -> torch.optim.AdamW:
+    model.encoder.requires_grad_(False)
+    rates = {
+        "control": settings.control_learning_rate or settings.learning_rate,
+        "action": settings.action_projection_learning_rate or settings.learning_rate,
+        "head": settings.diffusion_head_learning_rate or settings.learning_rate,
+        "backbone": settings.learning_rate,
+    }
+    parameters: dict[str, list[nn.Parameter]] = {name: [] for name in rates}
+    for name, parameter in model.predictor.named_parameters():
+        if not parameter.requires_grad:
+            continue
+        if name.startswith("control_adapter."):
+            group = "control"
+        elif name.startswith(("backbone_action_projection.", "diffusion_head.action_projection.")):
+            group = "action"
+        elif name.startswith("diffusion_head."):
+            group = "head"
+        else:
+            group = "backbone"
+        parameters[group].append(parameter)
+    return torch.optim.AdamW(
+        [{"name": name, "params": parameters[name], "lr": rate} for name, rate in rates.items()],
+        fused=next(model.parameters()).is_cuda,
+    )
+
+
+def configure_optimizer(
     model: SpeakUp, settings: FineTuneConfig, arguments: TrainingArguments
 ) -> torch.optim.Optimizer | None:
+    if settings.attention_rank and (not settings.adapter_only or settings.video_projection_learning_rate is None):
+        raise ValueError("Attention adaptation requires adapter_only and a video projection learning rate.")
     if not settings.adapter_only:
-        return None
+        return full_optimizer(model.to(arguments.device), settings)
     model.requires_grad_(False)
     adapter = model.predictor.control_adapter.requires_grad_(True)
     optimizer = None
     projection_rate = settings.video_projection_learning_rate
     if projection_rate is not None:
         projection = model.predictor.diffusion_head.video_output.output_projection.requires_grad_(True)
+        attention_parameters = []
+        if settings.attention_rank:
+            for name, layer in model.predictor.attention_projections().items():
+                updated = LowRankProjection(layer, settings.attention_rank)
+                model.set_submodule(name, updated)
+                attention_parameters.extend((updated.up.weight, updated.down.weight))
         model.to(arguments.device)
-        optimizer = torch.optim.AdamW(
-            [
-                {"params": adapter.parameters(), "lr": settings.learning_rate},
-                {"params": projection.parameters(), "lr": projection_rate},
-            ]
-        )
+        groups = [
+            {"params": adapter.parameters(), "lr": settings.learning_rate},
+            {"params": projection.parameters(), "lr": projection_rate},
+        ]
+        if attention_parameters:
+            groups.append({"params": attention_parameters, "lr": settings.attention_learning_rate})
+        optimizer = torch.optim.AdamW(groups)
     print(f"Trainable parameters {sum(value.numel() for value in model.parameters() if value.requires_grad)}")
     return optimizer
 
 
 def save_adapter(model: SpeakUp, settings: FineTuneConfig) -> None:
-    if not settings.adapter_only:
-        return
     if settings.video_projection_learning_rate is None:
         save_model(model.predictor.control_adapter, settings.output / "control-adapter.safetensors")
         return
@@ -75,9 +118,10 @@ def save_adapter(model: SpeakUp, settings: FineTuneConfig) -> None:
     save_file(weights, settings.output / "stage2.safetensors")
 
 
-def train_adapter(
+def train_world_model(
     settings: FineTuneConfig,
     original: PretrainConfig,
+    turn_steps: int,
     training: Dataset[dict[str, Tensor]],
     validation: Dataset[dict[str, Tensor]] | None = None,
 ) -> None:
@@ -95,7 +139,7 @@ def train_adapter(
         learning_rate=settings.learning_rate,
         warmup_steps=min(settings.max_steps // 10, 100),
         bf16=True,
-        save_strategy="no" if settings.adapter_only and not settings.resume else "steps",
+        save_strategy="steps" if settings.resume else "no",
         save_steps=settings.checkpoint_steps,
         save_total_limit=2,
         eval_strategy="steps" if validation is not None else "no",
@@ -103,6 +147,8 @@ def train_adapter(
         prediction_loss_only=True,
         label_names=["actions"],
         logging_steps=10,
+        logging_first_step=True,
+        disable_tqdm=True,
         dataloader_num_workers=settings.workers,
         dataloader_drop_last=True,
         remove_unused_columns=False,
@@ -120,15 +166,23 @@ def train_adapter(
     )
     updated = original.model_copy(update={"model": model_config, "objective": objective})
     torch.manual_seed(settings.seed)
-    model = SpeakUp.from_config(updated)
+    model = ActionConditionedTraining.from_config(updated)
+    model.turn_steps = turn_steps
+    model.ranking_weight = settings.ranking_weight
+    model.ranking_temperature = settings.ranking_temperature
     model.load_control_base(settings.checkpoint)
-    optimizer = configure_adapter(model, settings, arguments)
+    optimizer = configure_optimizer(model, settings, arguments)
     model.predictor.activation_checkpointing = True
     primary = arguments.process_index == 0
     if primary:
+        if not settings.adapter_only and optimizer is not None:
+            for group in optimizer.param_groups:
+                size = sum(parameter.numel() for parameter in group["params"])
+                print(f"{group['name']} parameters={size:,} lr={group['lr']:g}", flush=True)
         settings.output.mkdir(parents=True, exist_ok=True)
         (settings.output / "config.json").write_text(updated.model_dump_json(indent=2))
-        (settings.output / "finetune.json").write_text(settings.model_dump_json(indent=2))
+        if settings.adapter_only:
+            (settings.output / "finetune.json").write_text(settings.model_dump_json(include={"checkpoint"}))
     trainer = StreamingTrainer(
         model=model,
         args=arguments,
@@ -139,9 +193,23 @@ def train_adapter(
     )
     trainer.context_audio_dropout = settings.context_audio_dropout
     resume = get_last_checkpoint(str(settings.output)) if settings.resume and settings.output.is_dir() else None
-    trainer.train(resume_from_checkpoint=resume)
+    with compiler_config.patch(recompile_limit=settings.recompile_limit):
+        trainer.train(resume_from_checkpoint=resume)
     if primary:
-        save_adapter(model, settings)
+        if settings.adapter_only:
+            save_adapter(model, settings)
+        elif settings.resume:
+            checkpoint = settings.output / f"checkpoint-{trainer.state.global_step}"
+            weights = checkpoint / "model.safetensors"
+            with TemporaryDirectory(dir=settings.output) as staging:
+                export = Path(staging) / weights.name
+                try:
+                    export.hardlink_to(weights)
+                except OSError:
+                    save_model(model, export)
+                export.replace(settings.output / weights.name)
+        else:
+            save_model(model, settings.output / "model.safetensors")
 
 
 def train_stage2(settings: StageTwoConfig) -> None:
@@ -160,10 +228,16 @@ def train_stage2(settings: StageTwoConfig) -> None:
         run = run.model_copy(
             update={
                 "max_steps": settings.training_epochs * steps_per_epoch,
-                "checkpoint_steps": max(1, steps_per_epoch // 2),
+                "checkpoint_steps": min(run.checkpoint_steps, max(1, steps_per_epoch // 2)),
             }
         )
-    train_adapter(run, original, training, validation)
+    if int(os.environ.get("RANK", "0")) == 0:
+        sizes = [len(dataset) for dataset in training.datasets]
+        print(
+            f"Training {run.sources + run.observational_sources} sizes={sizes} total={len(training)} steps={run.max_steps}",
+            flush=True,
+        )
+    train_world_model(run, original, settings.data.turn_steps, training, validation)
 
 
 if __name__ == "__main__":

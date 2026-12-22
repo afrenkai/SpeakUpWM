@@ -50,6 +50,3 @@ trainer:
   eval_steps: 5000
   checkpoint_steps: 500
   checkpoint_limit: 4
-  milestone_steps: 5000
-  wandb_project: Speakup
-  wandb_mode: online

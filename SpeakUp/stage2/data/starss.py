@@ -12,6 +12,12 @@ class TurnWindow:
 
 
 @dataclass(frozen=True)
+class SourceWindow(TurnWindow):
+    endpoint_bearing: float
+    endpoint_elevation: float
+
+
+@dataclass(frozen=True)
 class StarssRecording:
     metadata: Path
     video: Path
@@ -86,7 +92,7 @@ def starss_windows(
     spacing: float,
     budget: int,
     random: np.random.Generator,
-) -> list[TurnWindow]:
+) -> list[SourceWindow]:
     """STARSS23 annotations use 100 ms ticks and positive azimuth to the left."""
     points: dict[int, list[tuple[int, int, float, float]]] = defaultdict(list)
     with recording.metadata.open() as annotations:
@@ -123,5 +129,7 @@ def starss_windows(
         if recording.split != "test":
             offsets = (random.choice(offsets),)
         for offset in offsets:
-            windows.append(TurnWindow(frame / 10, angle(bearing - float(offset))))
+            heading = angle(bearing - float(offset))
+            endpoint = points[frame + turn_ticks][0]
+            windows.append(SourceWindow(frame / 10, heading, angle(endpoint[2] - heading), endpoint[3]))
     return windows

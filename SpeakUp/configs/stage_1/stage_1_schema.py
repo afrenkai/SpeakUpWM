@@ -1,5 +1,5 @@
 from typing import Literal
-from pydantic import Field
+from pydantic import Field, PositiveInt
 from SpeakUp.models.schema import EncoderConfig, ModelSettings, Schema
 
 
@@ -58,10 +58,10 @@ class TrainerConfig(Schema):
     eval_steps: int = 5000
     checkpoint_steps: int = 500
     checkpoint_limit: int = 4
-    milestone_steps: int = 5000
+    milestone_steps: PositiveInt | None = None
     normalizer_from: str
     wandb_project: str = "Speakup"
-    wandb_mode: Literal["online", "offline", "disabled"] = "offline"
+    wandb_mode: Literal["online", "offline", "disabled"] = "disabled"
 
 
 class PretrainConfig(ModelSettings, Schema):

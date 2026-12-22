@@ -20,7 +20,7 @@ from transformers import (
 )
 from transformers.trainer_utils import get_last_checkpoint
 from SpeakUp.configs.loading import load_run_settings
-from SpeakUp.configs.schema import OptimizerConfig, PretrainConfig
+from SpeakUp.configs.stage_1.stage_1_schema import OptimizerConfig, PretrainConfig
 from SpeakUp.models.speakup import SpeakUp
 from SpeakUp.models.world_model import Block
 from SpeakUp.stage1.clips import build_evaluation_datasets, build_training_dataset
@@ -47,7 +47,7 @@ class WindowBuffer:
 
 class TrainingCallback(TrainerCallback):
     def __init__(
-        self, model: nn.Module, averaged: AveragedModel | None, milestone_steps: int, device: torch.device
+        self, model: nn.Module, averaged: AveragedModel | None, milestone_steps: int | None, device: torch.device
     ) -> None:
         self.model, self.averaged, self.milestone_steps = model, averaged, milestone_steps
         self.skipped = torch.zeros((), dtype=torch.int64, device=device)
@@ -70,11 +70,11 @@ class TrainingCallback(TrainerCallback):
     def on_save(
         self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **settings: object
     ) -> None:
-        if self.averaged is None:
+        if self.averaged is None or not state.is_world_process_zero:
             return
         checkpoint = Path(args.output_dir) / f"checkpoint-{state.global_step}"
         torch.save(self.averaged.state_dict(), checkpoint / "ema.pt")
-        if state.global_step % self.milestone_steps:
+        if self.milestone_steps is None or state.global_step % self.milestone_steps:
             return
         milestone = Path(args.output_dir) / "milestones" / f"step-{state.global_step}"
         milestone.mkdir(parents=True, exist_ok=True)
@@ -90,7 +90,7 @@ class WorldModelTrainer(Trainer):
         window_stride: int,
         buffer: WindowBuffer,
         averaged: AveragedModel | None,
-        milestone_steps: int,
+        milestone_steps: int | None,
         **settings: object,
     ) -> None:
         super().__init__(*arguments, **settings)
@@ -211,11 +211,12 @@ def main(config: PretrainConfig) -> None:
     per_step = trainer_config.batch_size * windows * int(os.environ.get("WORLD_SIZE", "1"))
     assert trainer_config.global_batch % per_step == 0, f"global batch {trainer_config.global_batch} vs {per_step}"
     output = Path(trainer_config.output)
-    os.environ.setdefault("WANDB_PROJECT", trainer_config.wandb_project)
-    os.environ.setdefault("WANDB_MODE", trainer_config.wandb_mode)
-    os.environ.setdefault("WANDB_DIR", trainer_config.output)
-    os.environ.setdefault("WANDB_RUN_ID", output.name)
-    os.environ.setdefault("WANDB_RESUME", "allow")
+    if trainer_config.wandb_mode != "disabled":
+        os.environ.setdefault("WANDB_PROJECT", trainer_config.wandb_project)
+        os.environ.setdefault("WANDB_MODE", trainer_config.wandb_mode)
+        os.environ.setdefault("WANDB_DIR", trainer_config.output)
+        os.environ.setdefault("WANDB_RUN_ID", output.name)
+        os.environ.setdefault("WANDB_RESUME", "allow")
     arguments = TrainingArguments(
         output_dir=trainer_config.output,
         run_name=output.name,
@@ -242,8 +243,8 @@ def main(config: PretrainConfig) -> None:
         ddp_find_unused_parameters=True,
         seed=data.seed,
     )
-    output.mkdir(parents=True, exist_ok=True)
     if arguments.process_index == 0:
+        output.mkdir(parents=True, exist_ok=True)
         (output / "config.json").write_text(config.model_dump_json(indent=2))
     resume = get_last_checkpoint(str(output))
     encoder_config = config.encoder.model_copy(update={"bfloat16": arguments.bf16})

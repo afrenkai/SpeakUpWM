@@ -5,11 +5,12 @@ import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from huggingface_hub import HfApi
-from safetensors.torch import load_model
+from huggingface_hub import CommitOperationAdd, HfApi
+from safetensors.torch import load_model, save
 from SpeakUp.models import encoders, schema, speakup, world_model
 from SpeakUp.models.schema import ModelSettings
 from SpeakUp.models.speakup import SpeakUp
+from SpeakUp.stage3.models.turn import TurnActor
 from SpeakUp.utils import hub
 
 
@@ -33,22 +34,6 @@ def export(model: SpeakUp, folder: Path, model_card: Path | None = None) -> None
     config.save_pretrained(folder)
     if model_card is not None:
         (folder / "README.md").write_bytes(model_card.read_bytes())
-
-
-def upload_stage2(arguments: list[str]) -> None:
-    parser = argparse.ArgumentParser(allow_abbrev=False, description="Upload a Stage 2 fit using hf upload.")
-    parser.add_argument("repo_id")
-    parser.add_argument("directory", type=Path)
-    parser.add_argument(
-        "--checkpoint",
-        type=Path,
-        help="Override the Stage 1 directory recorded in finetune.json.",
-    )
-    settings, upload_options = parser.parse_known_args(arguments)
-    model = SpeakUp.from_stage2_checkpoint(settings.directory, settings.checkpoint)
-    with TemporaryDirectory() as folder:
-        export(model, Path(folder))
-        subprocess.run(["hf", "upload", settings.repo_id, folder, *upload_options], check=True)
 
 
 def upload_stage1(
@@ -77,7 +62,73 @@ def upload_stage1(
     print(api.upload_folder(repo_id=repository, folder_path=folder, allow_patterns=files).commit_url)
 
 
+def upload_stage2(arguments: list[str]) -> None:
+    parser = argparse.ArgumentParser(allow_abbrev=False, description="Upload a Stage 2 fit using hf upload.")
+    parser.add_argument("repo_id")
+    parser.add_argument("directory", type=Path)
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        help="Override the Stage 1 directory recorded in finetune.json.",
+    )
+    settings, upload_options = parser.parse_known_args(arguments)
+    model = SpeakUp.from_stage2_checkpoint(settings.directory, settings.checkpoint)
+    with TemporaryDirectory() as folder:
+        export(model, Path(folder))
+        subprocess.run(["hf", "upload", settings.repo_id, folder, *upload_options], check=True)
+
+
+def upload_stage3(arguments: list[str]) -> None:
+    parser = argparse.ArgumentParser(description="Publish the turn actor policy.")
+    parser.add_argument("repo_id")
+    parser.add_argument("run", type=Path, help="Directory containing fit/ and policy/")
+    parser.add_argument("--output", type=Path, help="Save the policy locally before upload.")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(arguments)
+    fit = args.run / "fit"
+    model = ModelSettings.model_validate_json((fit / "config.json").read_text())
+    actor, run = TurnActor.from_checkpoint(args.run / "policy/actor.safetensors", model.encoder)
+    if run.fit.recorded_controls != model.model.recorded_controls:
+        raise ValueError("The policy and world model have different control layouts.")
+    data = run.data.model_copy(update={"panorama_media": None, "synthetic_sounds": None, "source_catalogs": {}})
+    settings = run.model_copy(
+        update={
+            "data": data,
+            "fit": run.fit.model_copy(update={"checkpoint": Path("base"), "output": Path("fit")}),
+            "policy": run.policy.model_copy(update={"output": Path("policy")}),
+        }
+    )
+    files = {
+        "config.json": settings.model_dump_json(indent=2).encode(),
+        "model.safetensors": save(actor.state_dict()),
+    }
+    if args.output:
+        args.output.mkdir(parents=True, exist_ok=True)
+        for name, content in files.items():
+            (args.output / name).write_bytes(content)
+    if args.dry_run:
+        print({name: len(content) for name, content in files.items()})
+        return
+    api = HfApi()
+    if api.repo_exists(args.repo_id):
+        conflicts = files.keys() & set(api.list_repo_files(args.repo_id))
+        if conflicts:
+            parser.error(f"Refusing to overwrite existing files in {args.repo_id}: {sorted(conflicts)}")
+    else:
+        api.create_repo(args.repo_id, private=True)
+    commit = api.create_commit(
+        repo_id=args.repo_id,
+        operations=[CommitOperationAdd(path_in_repo=name, path_or_fileobj=content) for name, content in files.items()],
+        commit_message="Add Stage 3 turn actor policy",
+    )
+    print(commit.oid)
+
+
 if __name__ == "__main__":
+    # holy trenches lololol
+    if sys.argv[1:2] == ["stage3"]:
+        upload_stage3(sys.argv[2:])
+        sys.exit()
     if sys.argv[1:2] == ["stage2"]:
         upload_stage2(sys.argv[2:])
         sys.exit()

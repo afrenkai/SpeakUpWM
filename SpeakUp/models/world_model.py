@@ -224,6 +224,16 @@ class FlowPredictor(nn.Module):
             }
         )
 
+    def attention_projections(self) -> dict[str, nn.Linear]:
+        return {
+            name: layer
+            for name, layer in self.named_modules(prefix="predictor")
+            if isinstance(layer, nn.Linear)
+            and name.endswith(
+                (".query_projection", ".value_projection", ".audio_projections.query", ".audio_projections.value")
+            )
+        }
+
     def embed_controls(self, controls: Tensor | None) -> Tensor:
         if controls is None:
             return self.null_action

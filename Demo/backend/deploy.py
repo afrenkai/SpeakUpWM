@@ -1,185 +1,92 @@
 from __future__ import annotations
 import os
-from asyncio import to_thread
 from collections.abc import Iterator
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from uuid import uuid4
 import modal
 from Demo.backend.schema import (
     DeploymentSettings,
-    ForecastJob,
     ForecastOptions,
+    HubEncoderConfig,
     PasswordSettings,
     ReplayAssets,
-    ReplayJob,
-    TurnBundle,
 )
-from SpeakUp.configs.schema import EncoderConfig
+from SpeakUp.models.schema import EncoderConfig
 
-
-def source_image(image: modal.Image, project: Path, environment: dict[str, str]) -> modal.Image:
-    return (
-        image.env({**environment, "PYTHONPATH": "/opt/speakup"})
-        .add_local_dir(
-            project / "Demo" / "backend",
-            "/opt/speakup/Demo/backend",
-            ignore=~modal.FilePatternMatcher("*.py"),
-        )
-        .add_local_dir(
-            project / "SpeakUp" / "configs",
-            "/opt/speakup/SpeakUp/configs",
-            ignore=~modal.FilePatternMatcher("schema.py"),
-        )
-        .add_local_file(
-            project / "SpeakUp" / "stage2" / "configs" / "schema.py",
-            "/opt/speakup/SpeakUp/stage2/configs/schema.py",
-        )
-        .add_local_file(
-            project / "SpeakUp" / "stage2" / "data" / "panoramic_turn.py",
-            "/opt/speakup/SpeakUp/stage2/data/panoramic_turn.py",
-        )
-    )
-
-
-def dependency_constraints(image: modal.Image, project: Path, platform: str) -> modal.Image:
-    directory = project / "Demo" / "backend"
-    return image.add_local_file(
-        directory / "common-constraints.txt",
-        "/tmp/speakup-common-constraints.txt",
-        copy=True,
-    ).add_local_file(
-        directory / f"{platform}-constraints.txt",
-        "/tmp/speakup-constraints.txt",
-        copy=True,
-    )
-
-
-def cpu_image_for(project: Path, environment: dict[str, str]) -> modal.Image:
-    base = modal.Image.debian_slim(python_version="3.12.16").apt_install("ffmpeg")
-    image = dependency_constraints(base, project, "cpu").uv_pip_install(
-        requirements=[str(project / "Demo" / "backend" / "cpu-requirements.txt")],
-        extra_index_url="https://download.pytorch.org/whl/cpu",
-        extra_options=(
-            "--index-strategy unsafe-best-match --constraint /tmp/speakup-common-constraints.txt "
-            "--constraint /tmp/speakup-constraints.txt"
-        ),
-    )
-    return (
-        source_image(image, project, environment)
-        .add_local_dir(project / "Demo" / "frontend", "/opt/speakup/Demo/frontend")
-        .add_local_dir(
-            project / "SpeakUp" / "utils",
-            "/opt/speakup/SpeakUp/utils",
-            ignore=~modal.FilePatternMatcher("example_read.py"),
-        )
-    )
-
-
-def gpu_image_for(project: Path, settings: DeploymentSettings, environment: dict[str, str]) -> modal.Image:
-    image = (
-        dependency_constraints(modal.Image.from_registry("lmsysorg/sglang:v0.5.22"), project, "gpu")
-        .add_local_file(
-            project / "Demo" / "backend" / "requirements.txt",
-            "/tmp/speakup-requirements.txt",
-            copy=True,
-        )
-        .add_local_file(
-            project / "Demo" / "backend" / "overrides.txt",
-            "/tmp/speakup-overrides.txt",
-            copy=True,
-        )
-        .run_commands(
-            "install -d -m 0700 /tmp/speakup-outlines",
-            "uv pip install --python /opt/sglang/bin/python --prerelease allow "
-            "--overrides /tmp/speakup-overrides.txt --constraint /tmp/speakup-common-constraints.txt "
-            "--constraint /tmp/speakup-constraints.txt "
-            "-r /tmp/speakup-requirements.txt",
-        )
-        .env(
-            {
-                "HF_HOME": f"{settings.cache_path}/huggingface",
-                "TORCH_HOME": f"{settings.cache_path}/torch",
-                "FLASHINFER_WORKSPACE_BASE": str(settings.cache_path),
-                "TORCHINDUCTOR_CACHE_DIR": f"{settings.cache_path}/torchinductor",
-                "TRITON_CACHE_DIR": f"{settings.cache_path}/triton",
-                "OUTLINES_CACHE_DIR": "/tmp/speakup-outlines",
-                "TORCHINDUCTOR_COMPILE_THREADS": "1",
-                "MAX_JOBS": "8",
-            }
-        )
-        .run_commands(
-            "uv pip install --python /opt/sglang/bin/python uv==0.13.10",
-            "/opt/sglang/bin/uv python install 3.12.16",
-            "/opt/sglang/bin/uv venv --allow-existing --python 3.12.16 /opt/sglang",
-            "install -d /opt/speakup/SpeakUp/configs /opt/speakup/SpeakUp/models " "/opt/speakup/SpeakUp/utils",
-        )
-        .run_commands(
-            "git clone --quiet --depth 1 https://github.com/facebookresearch/vjepa2.git /opt/vjepa2",
-            "sed -i -e 's/from timm.models.layers import/from timm.layers import/' "
-            "-e '/import torch.nn.functional as F/a from torch.nn.attention import SDPBackend, sdpa_kernel' "
-            "-e 's/torch.backends.cuda.sdp_kernel()/sdpa_kernel([SDPBackend.FLASH_ATTENTION, "
-            "SDPBackend.CUDNN_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH], set_priority=True)/' "
-            "/opt/vjepa2/src/models/utils/modules.py /opt/vjepa2/app/vjepa_2_1/models/utils/modules.py",
-        )
-    )
-    return (
-        source_image(image, project, environment)
-        .add_local_file(
-            project / "SpeakUp" / "stage2" / "models" / "real_turn.py",
-            "/opt/speakup/SpeakUp/stage2/models/real_turn.py",
-        )
-        .add_local_dir(
-            project / "SpeakUp" / "stage2",
-            "/opt/speakup/SpeakUp/stage2",
-            ignore=~modal.FilePatternMatcher("configs/policy.py", "models/spatial.py", "models/transition.py"),
-        )
-        .add_local_dir(
-            project / "SpeakUp" / "models",
-            "/opt/speakup/SpeakUp/models",
-            ignore=~modal.FilePatternMatcher(
-                "encoders.py",
-                "speakup.py",
-                "world_model.py",
-            ),
-        )
-        .add_local_dir(
-            project / "SpeakUp" / "utils",
-            "/opt/speakup/SpeakUp/utils",
-            ignore=~modal.FilePatternMatcher("hub.py", "hub_types.py"),
-        )
-    )
-
-
-project = Path(__file__).resolve().parents[2]
 settings = DeploymentSettings.from_environment()
-model_environment = {
-    name: os.environ[name]
-    for name in (
-        "SPEAKUP_MODEL_PATH",
-        "SPEAKUP_MODEL_REVISION",
-        "SPEAKUP_PRECISION",
-        "SPEAKUP_IMAGE_SIZE",
-        "SPEAKUP_POLICY_PATH",
-        "HF_HUB_OFFLINE",
+environment = {f"SPEAKUP_{name.upper()}": str(value) for name, value in settings.model_dump(exclude_unset=True).items()}
+environment["HF_HOME"] = f"{settings.cache_path}/huggingface"
+if "HF_HUB_OFFLINE" in os.environ:
+    environment["HF_HUB_OFFLINE"] = os.environ["HF_HUB_OFFLINE"]
+base = modal.Image.debian_slim(python_version="3.12.16")
+common = [
+    "modal==1.6.1",
+    "beartype==0.22.9",
+    "einops==0.8.2",
+    "jaxtyping==0.3.11",
+    "numpy==2.3.5",
+    "safetensors==0.8.0",
+    "huggingface-hub==1.33.0",
+]
+cpu_image = (
+    base.apt_install("ffmpeg")
+    .uv_pip_install(
+        *common,
+        "torch==2.14.1+cpu",
+        "torchcodec==0.17.0+cpu",
+        "fastapi==0.165.0",
+        "duckdb==1.5.6",
+        "jinja2==3.1.6",
+        "pillow==13.0.0",
+        "python-multipart==0.0.34",
+        "argon2-cffi==25.1.0",
+        "itsdangerous==2.2.0",
+        extra_index_url="https://download.pytorch.org/whl/cpu",
+        extra_options="--index-strategy unsafe-best-match",
     )
-    if name in os.environ
-}
-cpu_image = cpu_image_for(project, {**model_environment, "HF_HOME": f"{settings.cache_path}/huggingface"})
-gpu_image = gpu_image_for(project, settings, model_environment)
+    .env(environment)
+    .add_local_python_source("SpeakUp", "Demo.backend")
+    .add_local_python_source("Demo.frontend", ignore=[])
+)
+gpu_image = (
+    base.apt_install("git", "build-essential")
+    .uv_pip_install(
+        *common,
+        "torch==2.14.1",
+        "torchvision==0.29.1",
+        "torchaudio==2.11.0",
+        "torchao==0.17.0",
+        "flash-attn-4==4.0.0b41",
+        "nvidia-cutlass-dsl[cu13]==4.8.0",
+        "timm==1.0.30",
+        "diffusers==0.40.0",
+        "transformers==5.19.0",
+        "accelerate==1.16.0",
+        "scipy==1.18.1",
+    )
+    .run_commands("git clone --quiet --depth 1 https://github.com/facebookresearch/vjepa2.git /opt/vjepa2")
+    .env(
+        {
+            **environment,
+            "TORCH_HOME": f"{settings.cache_path}/torch",
+            "TORCHINDUCTOR_CACHE_DIR": f"{settings.cache_path}/torchinductor",
+            "TRITON_CACHE_DIR": f"{settings.cache_path}/triton",
+            "TORCHINDUCTOR_COMPILE_THREADS": "1",
+            "MAX_JOBS": "8",
+        }
+    )
+    .add_local_python_source("SpeakUp", "Demo.backend")
+)
 
 with cpu_image.imports():
     from fastapi import FastAPI
-    from Demo.backend.ambulance_media import prepare_ambulance_observation
+    from huggingface_hub import hf_hub_download
     from Demo.backend.media import InvalidClip, prepare_context
-    from Demo.backend.model_cache import load_encoder_config
-    from Demo.backend.runs import AmbulanceReplay
     from Demo.backend.server import create_app
 
 with gpu_image.imports():
-    from sglang_omni.config import FactoryArgs, PipelineConfig, StageConfig
-    from sglang_omni.pipeline.mp_runner import MultiProcessPipelineRunner
-    from Demo.backend.model_cache import forecast_snapshot, read_encoder_config, turn_snapshot, vjepa_checkpoint
+    from Demo.backend.comparison import VJepa
+    from Demo.backend.inference import ForecastStage
+    from Demo.backend.policy import forecast_snapshot
     from SpeakUp.models.encoders import JointEncoder
 
 app = modal.App("SpeakUp")
@@ -205,54 +112,14 @@ huggingface = modal.Secret.from_name("huggingface-secret", environment_name="mai
 )
 class ForecastGPU:
     @modal.enter()
-    async def start(self) -> None:
-        runtime = DeploymentSettings.from_environment()
-        pipeline = PipelineConfig(
-            model_path=runtime.model_path,
-            stages=[
-                StageConfig(
-                    name="forecast",
-                    process="forecast",
-                    factory_path="Demo.backend.inference.create_forecast_stage",
-                    factory=FactoryArgs(
-                        image_size=runtime.image_size,
-                        precision=runtime.precision,
-                        revision=runtime.model_revision,
-                        policy_path=(str(runtime.policy_path) if runtime.policy_path is not None else None),
-                    ),
-                    gpu=0,
-                    terminal=True,
-                )
-            ],
-        )
-        self.runner = MultiProcessPipelineRunner(pipeline)
-        await self.runner.start(timeout=1650)
-        await cache.commit.aio()
+    def start(self) -> None:
+        self.stage = ForecastStage(DeploymentSettings.from_environment())
+        self.stage.warmup()
+        cache.commit()
 
     @modal.method()
-    async def generate(self, context: bytes, options: dict[str, object]) -> bytes:
-        return await self.submit(context, ForecastOptions.model_validate(options))
-
-    @modal.method()
-    async def replay(self, context: bytes) -> bytes:
-        return await self.submit(context, None)
-
-    async def submit(self, context: bytes, options: ForecastOptions | None) -> bytes:
-        with TemporaryDirectory(prefix="speakup-gpu-") as directory:
-            job = (
-                ReplayJob(directory=Path(directory))
-                if options is None
-                else ForecastJob(directory=Path(directory), options=options)
-            )
-            await to_thread(job.context_path.write_bytes, context)
-            await self.runner.coordinator.submit(uuid4().hex, job.model_dump(mode="json"))
-            if options is None:
-                await cache.commit.aio()
-            return await to_thread(job.output_path.read_bytes)
-
-    @modal.exit()
-    async def shutdown(self) -> None:
-        await self.runner.stop()
+    def generate(self, context: bytes, options: dict[str, object]) -> bytes:
+        return self.stage.generate(context, ForecastOptions.model_validate(options))
 
 
 app.include(gpu_app)
@@ -271,11 +138,12 @@ app.include(gpu_app)
 def warm_cache() -> None:
     runtime = DeploymentSettings.from_environment()
     snapshot = forecast_snapshot(runtime.model_path, runtime.model_revision)
-    encoder = read_encoder_config(snapshot / "config.json")
+    if runtime.policy_path and runtime.world_path:
+        forecast_snapshot(runtime.world_path, runtime.world_revision)
+        forecast_snapshot(runtime.policy_path, runtime.policy_revision)
+    encoder = HubEncoderConfig.model_validate_json((snapshot / "config.json").read_text()).encoder
     JointEncoder(encoder)
-    if runtime.model_path == TurnBundle().base_model:
-        turn_snapshot()
-    vjepa_checkpoint()
+    VJepa.from_hub("cpu", encoder.total_frames, encoder.context_frames)
     cache.commit()
 
 
@@ -293,14 +161,11 @@ def warm_cache() -> None:
 )
 def decode_clip(payload: bytes, start: float | None, encoder_json: str) -> Iterator[bytes | float | str]:
     encoder = EncoderConfig.model_validate_json(encoder_json)
-    with TemporaryDirectory(prefix="speakup-decode-") as directory:
-        path = Path(directory) / "clip"
-        path.write_bytes(payload)
-        try:
-            prepared, resolved_start = prepare_context(path, start, encoder)
-        except InvalidClip as error:
-            yield str(error)
-            return
+    try:
+        prepared, resolved_start = prepare_context(payload, start, encoder)
+    except InvalidClip as error:
+        yield str(error)
+        return
     yield resolved_start
     chunk_bytes = 512 * 1024
     for offset in range(0, len(prepared), chunk_bytes):
@@ -329,13 +194,6 @@ class ModalForecastWorker:
     async def submit(self, context: bytes, options: ForecastOptions) -> str:
         call = await self.gpu.generate.spawn.aio(context, options.model_dump())
         return call.object_id
-
-    async def submit_replay(self, context: bytes) -> str:
-        call = await self.gpu.replay.spawn.aio(context)
-        return call.object_id
-
-    async def prepare_replay(self, movie: Path) -> bytes:
-        return await to_thread(prepare_ambulance_observation, movie)
 
     async def result(self, call_id: str) -> bytes | None:
         try:
@@ -380,21 +238,11 @@ class ModalForecastWorker:
 def web() -> FastAPI:
     runtime = DeploymentSettings.from_environment()
     login = PasswordSettings.from_environment()
-    encoder = load_encoder_config(runtime.model_path, runtime.model_revision).model_copy(
+    config = Path(hf_hub_download(runtime.model_path, "config.json", revision=runtime.model_revision))
+    encoder = HubEncoderConfig.model_validate_json(config.read_text()).encoder.model_copy(
         update={"image_size": runtime.image_size}
     )
     worker = ModalForecastWorker()
     assets = ReplayAssets(directory=runtime.data_path / "replay_assets")
-    replay = (
-        AmbulanceReplay(assets, runtime.data_path, worker)
-        if runtime.model_path == TurnBundle().base_model and assets.footage()["ambulance-demo"].is_file()
-        else None
-    )
-    return create_app(
-        runtime,
-        login,
-        encoder,
-        worker,
-        frontend_path=Path("/opt/speakup/Demo/frontend"),
-        replay=replay,
-    )
+    replay_assets = assets if assets.footage()["ambulance-demo"].is_file() else None
+    return create_app(runtime, login, encoder, worker, replay_assets=replay_assets)

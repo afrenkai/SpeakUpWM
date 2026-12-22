@@ -9,4 +9,4 @@
 set -e
 export SPEAKUP_EXTRA=cpu
 source slurm/environment.sh dotenv
-uv run --extra cpu -m SpeakUp.stage1.clips SpeakUp/stage1/configs/pretrain.yaml "$SPEAKUP_ROOT/durations" --split train --workers 28
+uv run --extra cpu -m SpeakUp.stage1.clips SpeakUp/configs/stage_1/pretrain.yaml "$SPEAKUP_ROOT/durations" --split train --workers 28

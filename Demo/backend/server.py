@@ -3,6 +3,7 @@ from base64 import b64encode
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from importlib.resources import files
 from io import BytesIO
 from math import isqrt, sqrt
 from pathlib import Path
@@ -26,23 +27,22 @@ from starlette.datastructures import UploadFile
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.staticfiles import StaticFiles
-from Demo.backend.ambulance_media import prepare_ambulance_forecast
-from Demo.backend.runs import AmbulanceReplay, ForecastQueue, RunStore
+from Demo.backend.media import prepare_panorama_context
+from Demo.backend.runs import ForecastQueue, RunStore
 from Demo.backend.schema import (
-    AmbulanceSample,
+    CameraSettings,
     DeploymentSettings,
     ForecastMode,
     ForecastOptions,
     ForecastWorker,
     LatentPanel,
     LatentPreview,
+    PanoramaSample,
     PasswordSettings,
     ReplayAssets,
-    ReplayStatus,
-    TurnBundle,
     normalize_username,
 )
-from SpeakUp.configs.schema import EncoderConfig
+from SpeakUp.models.schema import EncoderConfig
 
 
 def create_app(
@@ -52,12 +52,12 @@ def create_app(
     worker: ForecastWorker,
     *,
     frontend_path: Path | None = None,
-    replay: AmbulanceReplay | None = None,
+    replay_assets: ReplayAssets | None = None,
 ) -> FastAPI:
     store = RunStore(settings.data_path)
     access = DemoSession(store, worker.commit)
     queue = ForecastQueue(settings, encoder, store, worker)
-    frontend = frontend_path if frontend_path is not None else Path(__file__).resolve().parent.parent / "frontend"
+    frontend = frontend_path if frontend_path is not None else files("Demo.frontend")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -82,11 +82,11 @@ def create_app(
             access,
             queue,
             templates,
-            replay_assets=None if replay is None else replay.assets,
+            replay_assets=replay_assets,
         )
     )
-    if replay is not None:
-        app.include_router(replay_router(access, templates, replay))
+    if replay_assets is not None:
+        app.include_router(replay_router(access, templates, replay_assets))
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next: RequestResponseEndpoint) -> Response:
@@ -290,7 +290,9 @@ def demo_router(
     replay_assets: ReplayAssets | None,
 ) -> APIRouter:
     router = APIRouter()
-    playback_presets = () if replay_assets is None else replay_assets.playback_presets()
+    playback_presets = (
+        {} if replay_assets is None else {preset.endpoint: preset for preset in replay_assets.playback_presets()}
+    )
 
     async def render_runs(request: Request, account_xid: UUID, *, message: str = "", status: int = 200) -> Response:
         runs = await queue.recent(account_xid)
@@ -316,9 +318,8 @@ def demo_router(
                 "registration": request.query_params.get("register"),
                 "model": settings.model_path,
                 "forecast_image_size": queue.encoder.image_size,
-                "has_policy": settings.policy_path is not None,
                 "has_replay": replay_assets is not None,
-                "playback_presets": playback_presets,
+                "playback_presets": playback_presets.values(),
             },
         )
 
@@ -329,10 +330,7 @@ def demo_router(
     @router.post("/demos/{name}")
     async def run_demo(request: Request, name: str) -> Response:
         owner = access.require_write(request)
-        preset = next(
-            (item for item in playback_presets if item.endpoint == f"/demos/{name}"),
-            None,
-        )
+        preset = playback_presets.get(f"/demos/{name}")
         if preset is None or replay_assets is None:
             raise HTTPException(404, "The demo is unavailable.")
         source = replay_assets.footage()[preset.slug]
@@ -341,7 +339,13 @@ def demo_router(
         options = ForecastOptions(start=preset.start, steps=preset.steps, seed=preset.seed, compare=True)
         try:
             if name == "ambulance":
-                context = await to_thread(prepare_ambulance_forecast, source, queue.encoder)
+                context = await to_thread(
+                    prepare_panorama_context,
+                    source,
+                    queue.encoder,
+                    PanoramaSample(),
+                    include_policy=bool(settings.policy_path),
+                )
                 await queue.submit_context(owner, preset.title, context, options)
             else:
                 await queue.submit(owner, preset.title, source_chunks(source), options)
@@ -418,30 +422,22 @@ def demo_router(
     return router
 
 
-def replay_router(access: DemoSession, templates: Jinja2Templates, replay: AmbulanceReplay) -> APIRouter:
+def replay_router(access: DemoSession, templates: Jinja2Templates, assets: ReplayAssets) -> APIRouter:
     router = APIRouter(prefix="/replays")
-
-    def status_fragment(request: Request, status: ReplayStatus) -> Response:
-        return templates.TemplateResponse(
-            request,
-            "replay_status.html",
-            {"status": status},
-            status_code=202 if status.state == "pending" else 200,
-        )
 
     @router.get("/ambulance")
     async def page(request: Request) -> Response:
         access.require_user(request)
-        sample, bundle = AmbulanceSample(), TurnBundle()
-        left = bundle.action_degrees[0]
-        right = bundle.action_degrees[-1]
+        sample, camera_settings = PanoramaSample(), CameraSettings()
+        left = camera_settings.action_degrees[0]
+        right = camera_settings.action_degrees[-1]
         views = (
             ("opening", f"Opening · {sample.cutoff:.1f} s"),
             ("left", f"Left {abs(left):g}°"),
             ("center", "Hold"),
             ("right", f"Right {right:g}°"),
         )
-        footage = replay.assets.footage()
+        footage = assets.footage()
         comparisons = {
             "hut-latent-stream": "Top Hut",
             "ambulance-latent-comparison": "Ambulance",
@@ -450,41 +446,19 @@ def replay_router(access: DemoSession, templates: Jinja2Templates, replay: Ambul
             request,
             "replay.html",
             {
-                "status": await replay.status(),
-                "csrf": access.csrf_token(request),
                 "views": views,
+                "policy_replay": footage["ambulance-policy"].is_file(),
                 "comparisons": {name: title for name, title in comparisons.items() if footage[name].is_file()},
                 "cutoff": sample.cutoff,
-                "replay_time": sample.cutoff + bundle.forecast_seconds,
-                "field_of_view": bundle.field_of_view_degrees,
+                "replay_time": sample.cutoff + camera_settings.forecast_seconds,
+                "field_of_view": camera_settings.field_of_view_degrees,
             },
-        )
-
-    @router.post("/ambulance")
-    async def start(request: Request) -> Response:
-        access.require_write(request)
-        return status_fragment(request, await replay.start())
-
-    @router.get("/ambulance/status")
-    async def status(request: Request) -> Response:
-        access.require_user(request)
-        return status_fragment(request, await replay.status())
-
-    @router.get("/ambulance/candidates")
-    async def candidates(request: Request) -> Response:
-        access.require_user(request)
-        if (await replay.status()).state != "complete":
-            raise HTTPException(404, "Replay candidates are unavailable.")
-        return FileResponse(
-            replay.result_path,
-            media_type="application/octet-stream",
-            filename="ambulance-yaw.safetensors",
         )
 
     @router.get("/footage/{name}")
     async def footage(request: Request, name: str) -> Response:
         access.require_user(request)
-        path = replay.assets.footage().get(name)
+        path = assets.footage().get(name)
         if path is None or not path.is_file():
             raise HTTPException(404, "Recorded replay unavailable.")
         return FileResponse(path, media_type="video/mp4" if path.suffix == ".mp4" else "image/webp")
@@ -522,7 +496,8 @@ def latent_panel(
     title: str,
     rgb: UInt8[np.ndarray, "step patch 3"],
     action: int | None = None,
-    action_source: str = "Visual match",
+    action_source: str | None = None,
+    turn_degrees: float | None = None,
 ) -> LatentPanel:
     steps, patches = rgb.shape[:2]
     grid_size = isqrt(patches)
@@ -547,6 +522,7 @@ def latent_panel(
         "preview_png": preview_png,
         "action": action,
         "action_source": action_source,
+        "turn_degrees": turn_degrees,
     }
 
 
@@ -583,17 +559,8 @@ def load_latent_preview(path: Path, video_rate: int) -> LatentPreview:
         metadata = artifact.metadata() or {}
         tensors = artifact.keys()
         if "stereo_rgb" in tensors:
-            panels = [
-                latent_panel(
-                    title,
-                    artifact.get_tensor(f"{mode}_rgb"),
-                    int(artifact.get_tensor(f"{mode}_action").item()),
-                    (
-                        "Visual match"
-                        if mode == ForecastMode.vjepa
-                        else metadata.get("speakup_action_source", "Visual match")
-                    ),
-                )
+            views = [
+                (mode, title, artifact.get_tensor(f"{mode}_rgb"))
                 for mode, title in (
                     (ForecastMode.stereo, "SpeakUp + stereo"),
                     (ForecastMode.muted, "SpeakUp · audio masked"),
@@ -604,7 +571,22 @@ def load_latent_preview(path: Path, video_rate: int) -> LatentPreview:
             video = artifact.get_tensor("predicted_video")[0, 0]
             if not video.size or not np.isfinite(video).all():
                 raise ValueError("Invalid video latents.")
-            panels = [latent_panel("Video latents", project_video_rgb(video))]
+            views = [(ForecastMode.stereo, "Video latents", project_video_rgb(video))]
+
+        panels = []
+        for mode, title, rgb in views:
+            if mode == ForecastMode.vjepa or f"{mode}_turn_degrees" not in tensors:
+                panels.append(latent_panel(title, rgb))
+                continue
+            panels.append(
+                latent_panel(
+                    title,
+                    rgb,
+                    int(artifact.get_tensor(f"{mode}_action").item()),
+                    metadata["speakup_action_source"],
+                    float(artifact.get_tensor(f"{mode}_turn_degrees").item()),
+                )
+            )
         return summarize_latents(
             panels,
             artifact.get_tensor("predicted_audio"),
