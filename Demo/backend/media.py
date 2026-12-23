@@ -16,17 +16,11 @@ from SpeakUp.utils.example_read import ClipReader
 
 
 class InvalidClip(ValueError):
-    pass
+    """The requested window could not be read from both audio and video tracks."""
 
 
 def clip_open_error(payload: bytes) -> str:
-    """
-    tries to ffprobe subprocess's check_output (based on payload byte input) and send err to /dev/null. Saves us time on torchcodec randomly exploding everywhere
-
-    @param payload: bytes of av clip that isn't working
-
-    Returns: str of err
-    """
+    """Use ffprobe to explain why the clip failed to open."""
     try:
         probe = check_output(
             ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", "pipe:0"],
@@ -51,6 +45,19 @@ def clip_open_error(payload: bytes) -> str:
 
 
 def prepare_context(payload: bytes, start: float | None, config: EncoderConfig) -> tuple[bytes, float]:
+    """
+    Pack the frames and audio into safetensors.
+
+    @param: payload - Uploaded media bytes. (bytes)
+    @param: start - Offset in seconds, or None for the first usable window. (float | None)
+    @param: config - Observation length, resolution and sampling rates. (EncoderConfig)
+
+    Returns:
+        tuple[bytes, float] - Safetensors bytes and actual start time in seconds.
+
+    Raises:
+        InvalidClip: If the requested observation cannot be decoded.
+    """
     frames, waveform, resolved_start = read_context(payload, start, config)
     context = save({"frames": frames.contiguous(), "waveform": waveform.contiguous()})
     return context, resolved_start
@@ -60,6 +67,19 @@ def prepare_context(payload: bytes, start: float | None, config: EncoderConfig) 
 def read_context(
     payload: bytes, start: float | None, config: EncoderConfig
 ) -> tuple[UInt8[Tensor, "1 time 3 height width"], Float32[Tensor, "1 4 sample"], float]:
+    """
+    Read synchronized frames and audio, padding the end of the waveform with silence.
+
+    @param: payload - Uploaded media bytes. (bytes)
+    @param: start - Offset in seconds, or None to use the first shared timestamp. (float | None)
+    @param: config - Observation length and sampling rates. (EncoderConfig)
+
+    Returns:
+        tuple[Tensor, Tensor, float] - RGB frames, padded waveform and resolved start time in seconds.
+
+    Raises:
+        InvalidClip: If the clip cannot be opened or decoded, or the window falls outside the shared track duration.
+    """
     try:
         reader = ClipReader(payload, config)
     except (RuntimeError, ValueError, IndexError, NotImplementedError) as error:
@@ -80,12 +100,29 @@ def read_context(
 
 
 def panorama_camera(movie: Path, sample: PanoramaSample) -> VideoDecoder:
+    """Open the panorama with exact seeking."""
     return VideoDecoder(movie, seek_mode="exact", transforms=[Resize(sample.panorama_size)])
 
 
 def prepare_panorama_context(
     movie: Path, config: EncoderConfig, sample: PanoramaSample, *, include_policy: bool = False
 ) -> bytes:
+    """
+    Render a fixed camera view and rotate the audio to match.
+
+    Pad short clips with the first frame and silence.
+
+    @param: movie - Panoramic recording with four-channel audio. (Path)
+    @param: config - Forecast model's observation settings. (EncoderConfig)
+    @param: sample - Camera heading, cutoff time and audio channel order. (PanoramaSample)
+    @param: include_policy - Whether to include a separate crop for the actor. (bool)
+
+    Returns:
+        bytes - Serialized frames and camera-relative audio.
+
+    Raises:
+        InvalidClip: If the audio does not contain four complete channels through the cutoff.
+    """
     camera = CameraSettings()
     count = min(round(sample.cutoff * config.video_rate), config.context_frames)
     times = [sample.cutoff - index / config.video_rate for index in reversed(range(count))]
@@ -93,6 +130,7 @@ def prepare_panorama_context(
     headings = torch.full((count,), sample.heading)
 
     def opening(size: int) -> UInt8[Tensor, "1 time 3 height width"]:
+        """Pad short clips with copies of the first frame."""
         frames = (
             perspective(panoramas, headings, size, camera.field_of_view_degrees).round().clamp(0, 255).to(torch.uint8)
         )
@@ -115,11 +153,13 @@ def prepare_panorama_context(
 
 
 def save_view(view: Float32[Tensor, "3 height width"], path: Path) -> None:
+    """Save a lossless RGB still."""
     pixels = view.round().clamp(0, 255).to(torch.uint8).movedim(0, -1).contiguous()
     Image.fromarray(pixels.numpy()).save(path, lossless=True)
 
 
 def prepare_panorama_replay(movie: Path, assets: ReplayAssets) -> None:
+    """Save the opening and the recorded left, straight and right views for replay."""
     sample, camera_settings = PanoramaSample(), CameraSettings()
     angles = torch.tensor(camera_settings.action_degrees)
     heading = torch.tensor([sample.heading])
@@ -142,6 +182,7 @@ def prepare_panorama_replay(movie: Path, assets: ReplayAssets) -> None:
 
 
 def main() -> None:
+    """Generate the replay stills."""
     parser = ArgumentParser(description="Prepare the recorded ambulance replay frames.")
     parser.add_argument("clip", type=Path)
     parser.add_argument("output", type=Path)

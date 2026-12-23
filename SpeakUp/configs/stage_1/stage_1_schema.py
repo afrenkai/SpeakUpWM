@@ -29,10 +29,19 @@ class DatasetConfig(Schema):
     attempts: int = 16
 
     def windows_per_segment(self, encoder: EncoderConfig) -> int:
+        """
+        Count complete windows, including the one starting at frame zero.
+
+        @param: encoder - Encoder defining the full clip length. (EncoderConfig)
+
+        Returns:
+            int - Number of overlapping windows in one segment.
+        """
         return (self.segment_frames - encoder.total_frames) // self.window_stride + 1
 
 
 class OptimizerConfig(Schema):
+    """Optimizers used (dion3) and scheduler"""
     name: Literal["dion3", "adamw"] = "dion3"
     learning_rate: float = 3e-4
     weight_decay: float = 0.1

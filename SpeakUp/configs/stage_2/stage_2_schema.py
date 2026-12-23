@@ -5,6 +5,9 @@ from SpeakUp.models.schema import EncoderConfig, RecordedControlsConfig, Schema
 
 
 class FineTuneConfig(Schema):
+    """Select the base checkpoint, training sources and weights to fine-tune. Fine tune performed with audio dropout and accordingly ranking weight controls to measure strength.
+    """
+
     checkpoint: Path
     output: Path
     sources: tuple[str, ...]
@@ -35,12 +38,16 @@ class FineTuneConfig(Schema):
 
 
 class SyntheticAcousticsConfig(Schema):
+    """Set the ear separation, speed of sound and level difference"""
     ear_spacing_m: PositiveFloat = 0.18
     sound_speed_m_per_s: PositiveFloat = 343.0
     ear_level_db: PositiveFloat = 8.0
 
 
 class StageTwoDataConfig(Schema):
+    """Define the recording splits and the camera movement within each forecast.
+    """
+
     forecast_steps: PositiveInt
     turn_steps: PositiveInt
     training_turn_degrees: tuple[PositiveFloat, PositiveFloat]
@@ -61,6 +68,14 @@ class StageTwoDataConfig(Schema):
     minimum_game_ticks: PositiveInt = 4
 
     def encoder_for_forecast(self, encoder: EncoderConfig) -> EncoderConfig:
+        """
+        Return a copy of the observed frames and forecast.
+
+        @param: encoder - Base encoder configuration. (EncoderConfig)
+
+        Returns:
+            EncoderConfig - Copy with the same context and a stage-two forecast length.
+        """
         return encoder.model_copy(update={"total_frames": encoder.context_frames + self.forecast_steps})
 
 

@@ -54,6 +54,11 @@ def create_app(
     frontend_path: Path | None = None,
     replay_assets: ReplayAssets | None = None,
 ) -> FastAPI:
+    """
+    Build the FastAPI app around a forecast worker.
+
+    The upload and polling requests must use the same signed-in session.
+    """
     store = RunStore(settings.data_path)
     access = DemoSession(store, worker.commit)
     queue = ForecastQueue(settings, encoder, store, worker)
@@ -61,6 +66,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        """Load active accounts at startup."""
         access.active_accounts = await to_thread(store.initialize, login.password_hashes)
         yield
 
@@ -90,6 +96,7 @@ def create_app(
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        """Set cache and security headers."""
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -103,10 +110,12 @@ def create_app(
 
     @app.get("/health")
     async def health() -> dict[str, str]:
+        """Report readiness and model path."""
         return {"status": "ready", "model": settings.model_path}
 
     @app.post("/predict", status_code=202)
     async def predict(request: Request, options: Annotated[ForecastOptions, Query()]) -> dict[str, str]:
+        """Submit a clip and return a URL the client can poll for the forecast."""
         account_xid = access.require_write(request)
         submission = await queue.submit(account_xid, "Uploaded clip", request.stream(), options)
         run_id = submission.run_id
@@ -114,6 +123,12 @@ def create_app(
 
     @app.get("/predict/{run_id}", response_class=Response)
     async def result(request: Request, run_id: UUID) -> Response:
+        """
+        Return HTTP 202 while the worker runs and serve the tensor file once it finishes.
+
+        Raises:
+            HTTPException: If the run is unavailable or failed.
+        """
         account_xid = access.require_user(request)
         runs = await queue.recent(account_xid, run_id)
         if not runs:
@@ -130,7 +145,10 @@ def create_app(
 
 
 class DemoSession:
+    """Manage signed-in accounts, CSRF tokens and the shared login attempt limit."""
+
     def __init__(self, runs: RunStore, commit: Callable[[], Awaitable[None]]) -> None:
+        """Set up account storage and password checks."""
         self.runs = runs
         self.commit = commit
         self.hasher = PasswordHasher()
@@ -141,6 +159,7 @@ class DemoSession:
         self.active_accounts: frozenset[UUID] = frozenset()
 
     def user(self, request: Request) -> UUID | None:
+        """Return the current account ID, or None for guests."""
         account = request.session.get("account_xid")
         if not isinstance(account, str):
             return None
@@ -151,12 +170,19 @@ class DemoSession:
         return account_xid if account_xid in self.active_accounts else None
 
     def require_user(self, request: Request) -> UUID:
+        """
+        Return the signed-in user's account ID.
+
+        Raises:
+            HTTPException: If the session has no active account.
+        """
         account_xid = self.user(request)
         if account_xid is None:
             raise HTTPException(401, "Sign in to continue.")
         return account_xid
 
     def csrf_token(self, request: Request) -> str:
+        """Reuse the session token or create one."""
         token = request.session.get("csrf")
         if not isinstance(token, str):
             token = token_urlsafe(32)
@@ -164,16 +190,34 @@ class DemoSession:
         return token
 
     def check_csrf(self, request: Request, submitted: str) -> None:
+        """
+        Reject missing or mismatched tokens.
+
+        Raises:
+            HTTPException: If the submitted token is missing or does not match.
+        """
         token = request.session.get("csrf")
         if not isinstance(token, str) or not compare_digest(token.encode(), submitted.encode()):
             raise HTTPException(403, "Reload the page and try again.")
 
     def require_write(self, request: Request) -> UUID:
+        """
+        Check the session and CSRF header.
+
+        Raises:
+            HTTPException: If authentication or token validation failed.
+        """
         account_xid = self.require_user(request)
         self.check_csrf(request, request.headers.get("X-CSRF-Token", ""))
         return account_xid
 
     def check_account_budget(self) -> None:
+        """
+        Allow up to 20 login or signup attempts per minute across all users.
+
+        Raises:
+            HTTPException: If the rolling attempt limit has been reached.
+        """
         now = monotonic()
         while self.attempts and self.attempts[0] <= now - 60:
             self.attempts.popleft()
@@ -186,6 +230,7 @@ class DemoSession:
         self.attempts.append(now)
 
     def verify_password(self, username: str | None, password: str) -> UUID | None:
+        """Return the account ID if the password matches."""
         credentials = self.runs.credentials(username)
         account_xid, password_hash = credentials or (None, self.dummy_hash)
         try:
@@ -195,15 +240,18 @@ class DemoSession:
         return account_xid
 
     def sign_in(self, request: Request, account_xid: UUID) -> RedirectResponse:
+        """Reset the session and redirect home."""
         request.session.clear()
         request.session.update(account_xid=str(account_xid), csrf=token_urlsafe(32))
         return RedirectResponse("/", status_code=303)
 
     def router(self) -> APIRouter:
+        """Build the login, signup and logout routes."""
         router = APIRouter()
 
         @router.post("/login")
         async def login(request: Request) -> Response:
+            """Check credentials and redirect home."""
             fields = await read_account_form(request)
             self.check_csrf(request, fields["csrf"])
             self.check_account_budget()
@@ -219,6 +267,7 @@ class DemoSession:
 
         @router.post("/register")
         async def register(request: Request) -> Response:
+            """Create the account and sign in."""
             fields = await read_account_form(request)
             self.check_csrf(request, fields["csrf"])
             if self.user(request) is not None:
@@ -240,6 +289,7 @@ class DemoSession:
 
         @router.post("/logout")
         async def logout(request: Request) -> Response:
+            """Clear the session and reload."""
             self.require_write(request)
             request.session.clear()
             return Response(headers={"HX-Redirect": "/"})
@@ -248,6 +298,12 @@ class DemoSession:
 
 
 async def read_account_form(request: Request) -> dict[str, str]:
+    """
+    Parse the form and reject duplicate fields.
+
+    Raises:
+        HTTPException: If the body is oversized, malformed, duplicated or in the wrong format.
+    """
     content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
     if content_type != "application/x-www-form-urlencoded":
         raise HTTPException(415, "Use the account form.")
@@ -271,11 +327,13 @@ async def read_account_form(request: Request) -> dict[str, str]:
 
 
 async def upload_chunks(clip: UploadFile) -> AsyncIterator[bytes]:
+    """Read the upload in chunks."""
     while chunk := await clip.read(1024 * 1024):
         yield chunk
 
 
 async def source_chunks(path: Path) -> AsyncIterator[bytes]:
+    """Stream a local clip without blocking the event loop."""
     with path.open("rb") as stream:
         while chunk := await to_thread(stream.read, 1024 * 1024):
             yield chunk
@@ -289,12 +347,14 @@ def demo_router(
     *,
     replay_assets: ReplayAssets | None,
 ) -> APIRouter:
+    """Build the routes for uploads, demos and run history."""
     router = APIRouter()
     playback_presets = (
         {} if replay_assets is None else {preset.endpoint: preset for preset in replay_assets.playback_presets()}
     )
 
     async def render_runs(request: Request, account_xid: UUID, *, message: str = "", status: int = 200) -> Response:
+        """Render the updated run list."""
         runs = await queue.recent(account_xid)
         return templates.TemplateResponse(
             request,
@@ -305,6 +365,7 @@ def demo_router(
 
     @router.get("/")
     async def home(request: Request) -> Response:
+        """Show the available demos."""
         account_xid = access.user(request)
         runs = [] if account_xid is None else await queue.recent(account_xid)
         return templates.TemplateResponse(
@@ -325,10 +386,17 @@ def demo_router(
 
     @router.get("/runs")
     async def history(request: Request) -> Response:
+        """Return the user's recent runs."""
         return await render_runs(request, access.require_user(request))
 
     @router.post("/demos/{name}")
     async def run_demo(request: Request, name: str) -> Response:
+        """
+        Queue a built-in demo.
+
+        Raises:
+            HTTPException: If the requested demo is unavailable.
+        """
         owner = access.require_write(request)
         preset = playback_presets.get(f"/demos/{name}")
         if preset is None or replay_assets is None:
@@ -355,6 +423,12 @@ def demo_router(
 
     @router.get("/runs/{run_id}")
     async def preview(request: Request, run_id: UUID) -> Response:
+        """
+        Show the forecast and audio levels.
+
+        Raises:
+            HTTPException: If the forecast is unavailable or unreadable.
+        """
         owner = access.require_user(request)
         runs = await queue.recent(owner, run_id)
         if not runs or runs[0].status != "complete":
@@ -377,6 +451,13 @@ def demo_router(
 
     @router.post("/runs")
     async def create_run(request: Request) -> Response:
+        """
+        Queue an upload and send back the detected start time.
+
+        Raises:
+            HTTPException: If the upload lacks a length, exceeds the limit or contains no usable
+                clip.
+        """
         account_xid = access.require_write(request)
         try:
             length = request.headers.get("content-length", "")
@@ -423,10 +504,12 @@ def demo_router(
 
 
 def replay_router(access: DemoSession, templates: Jinja2Templates, assets: ReplayAssets) -> APIRouter:
+    """Build the replay routes."""
     router = APIRouter(prefix="/replays")
 
     @router.get("/ambulance")
     async def page(request: Request) -> Response:
+        """Show the camera comparison."""
         access.require_user(request)
         sample, camera_settings = PanoramaSample(), CameraSettings()
         left = camera_settings.action_degrees[0]
@@ -457,6 +540,12 @@ def replay_router(access: DemoSession, templates: Jinja2Templates, assets: Repla
 
     @router.get("/footage/{name}")
     async def footage(request: Request, name: str) -> Response:
+        """
+        Serve a replay clip or still.
+
+        Raises:
+            HTTPException: If the requested recording is unavailable.
+        """
         access.require_user(request)
         path = assets.footage().get(name)
         if path is None or not path.is_file():
@@ -470,6 +559,7 @@ def replay_router(access: DemoSession, templates: Jinja2Templates, assets: Repla
 def project_video_rgb(
     video: Float32[np.ndarray, "step patch feature"],
 ) -> UInt8[np.ndarray, "step patch 3"]:
+    """Map the first three principal components of the clip's patch features to RGB."""
     steps, patches, features = video.shape
     patch_features = video.reshape(steps * patches, features)
     reference_indices = np.random.default_rng(0).choice(
@@ -499,6 +589,21 @@ def latent_panel(
     action_source: str | None = None,
     turn_degrees: float | None = None,
 ) -> LatentPanel:
+    """
+    Stack frames into a PNG strip.
+
+    @param: title - Caption displayed above the strip. (str)
+    @param: rgb - RGB bytes indexed by frame and patch. (np.ndarray)
+    @param: action - Optional direction code. (int | None)
+    @param: action_source - Label identifying the camera controller. (str | None)
+    @param: turn_degrees - Optional signed camera rotation in degrees. (float | None)
+
+    Returns:
+        LatentPanel - Encoded image strip with frame count and optional camera metadata.
+
+    Raises:
+        ValueError: If the forecast cannot form a valid panel.
+    """
     steps, patches = rgb.shape[:2]
     grid_size = isqrt(patches)
     if steps < 1 or grid_size**2 != patches or grid_size < 1 or action not in (None, -1, 0, 1):
@@ -532,6 +637,21 @@ def summarize_latents(
     audio: Float32[np.ndarray, "1 1 step packed_audio_feature"],
     steps_per_second: int,
 ) -> LatentPreview:
+    """
+    Compute per-frame RMS values for each audio feature channel.
+
+    These values measure feature magnitude, not sound pressure.
+
+    @param: panels - Video strips for the same forecast. (list[LatentPanel])
+    @param: audio - Packed audio features for one sample. (np.ndarray)
+    @param: steps_per_second - Playback rate in frames per second. (int)
+
+    Returns:
+        LatentPreview - Panels, playback timing and per-channel RMS values.
+
+    Raises:
+        ValueError: If frame counts disagree, dimensions are invalid or audio values are nonfinite.
+    """
     steps = audio.shape[2]
     audio_features = audio.shape[-1] // 3
     if (
@@ -542,6 +662,7 @@ def summarize_latents(
         raise ValueError("Invalid latent forecast dimensions.")
 
     audio_channels = audio.reshape(steps, 3, audio_features)
+    # Divide the feature norm by sqrt(width) to get RMS per channel, independent of embedding width.
     audio_levels = np.linalg.norm(audio_channels, axis=-1) / sqrt(audio_features)
     if not np.isfinite(audio_levels).all():
         raise ValueError("Forecast contains non-finite latents.")
@@ -555,6 +676,18 @@ def summarize_latents(
 
 
 def load_latent_preview(path: Path, video_rate: int) -> LatentPreview:
+    """
+    Load a saved preview, using the supplied frame rate if the file omits it.
+
+    @param: path - Saved forecast file. (Path)
+    @param: video_rate - Fallback playback rate in frames per second. (int)
+
+    Returns:
+        LatentPreview - Preview data ready for the HTML player.
+
+    Raises:
+        ValueError: If the saved features cannot be displayed.
+    """
     with safe_open(str(path), framework="np") as artifact:
         metadata = artifact.metadata() or {}
         tensors = artifact.keys()

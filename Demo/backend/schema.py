@@ -20,16 +20,7 @@ from SpeakUp.models.schema import EncoderConfig
 
 
 def normalize_username(value: str) -> str | None:
-    """
-    not sure how to handle this, pretty stupid but for unames pre-uuid
-    need it to be alphanum and alphanum with a couple special chars of length
-    3 to 63.
-
-    @param value: String which is the user's entered username
-
-    Returns:
-        lowercased and whitespace removed username iff it matches the regex.
-    """
+    """Trim and lowercase the username, or return None if invalid."""
     cleaned = value.strip().lower()
     return cleaned if fullmatch(r"[a-z0-9][a-z0-9_.-]{2,63}", cleaned) else None
 
@@ -42,6 +33,12 @@ class PasswordSettings(BaseModel):
     @field_validator("session_secret")
     @classmethod
     def validate_secret(cls, secret: SecretStr) -> SecretStr:
+        """
+        Check the session key length.
+
+        Raises:
+            ValueError: If the key is shorter than 32 characters.
+        """
         if len(secret.get_secret_value()) < 32:
             raise ValueError("The session secret must be at least 32 characters.")
         return secret
@@ -49,6 +46,12 @@ class PasswordSettings(BaseModel):
     @field_validator("password_hashes")
     @classmethod
     def validate_accounts(cls, accounts: dict[str, SecretStr]) -> dict[str, SecretStr]:
+        """
+        Check for normalized usernames and Argon2id hashes.
+
+        Raises:
+            ValueError: If a username or password hash is malformed.
+        """
         for username, password_hash in accounts.items():
             if normalize_username(username) != username or not password_hash.get_secret_value().startswith(
                 "$argon2id$"
@@ -58,6 +61,12 @@ class PasswordSettings(BaseModel):
 
     @classmethod
     def from_environment(cls) -> Self:
+        """
+        Read auth settings from the environment.
+
+        Raises:
+            ValueError: If the supplied authentication configuration is invalid.
+        """
         try:
             accounts = loads(os.environ.get("SPEAKUP_PASSWORD_HASHES", "{}"))
             return cls.model_validate(
@@ -75,7 +84,6 @@ type Precision = Literal["bf16", "fp8"]
 
 class DeploymentSettings(BaseModel):
     model_path: str = "afrenkai/speakup"
-    # no slugs for now since ew use hf, so just pass in a link via hf
     model_revision: str | None = None
     world_path: str | None = None
     world_revision: str | None = None
@@ -87,17 +95,23 @@ class DeploymentSettings(BaseModel):
     cache_volume: str = "speakup-cache"
     data_path: Path = Path("/data")
     data_volume: str = "speakup-demo-data"
-    # decided that max size of an av clip can be 256MB, probably way too big but w/e
     max_clip_bytes: int = 32 * 1024 * 1024
 
     @model_validator(mode="after")
     def validate_policy_models(self) -> Self:
+        """
+        Require both model paths when camera control is enabled.
+
+        Raises:
+            ValueError: If only one of the actor and world model paths was supplied.
+        """
         if bool(self.policy_path) != bool(self.world_path):
             raise ValueError("Set SPEAKUP_POLICY_PATH and SPEAKUP_WORLD_PATH together.")
         return self
 
     @classmethod
     def from_environment(cls) -> Self:
+        """Read deployment settings from the environment."""
         return cls.model_validate(
             {
                 field: os.environ[name]
@@ -117,6 +131,8 @@ class DeploymentSettings(BaseModel):
 
 
 class ForecastOptions(BaseModel):
+    """Playback start in seconds, Euler integration steps, random seed and comparison flag."""
+
     start: float = Field(default=0.0, ge=0, allow_inf_nan=False)
     steps: int = Field(default=8, ge=1, le=16)
     seed: int = Field(default=0, ge=0, le=2**63 - 1)
@@ -124,20 +140,39 @@ class ForecastOptions(BaseModel):
 
 
 class ForecastSubmission(NamedTuple):
+    """Run ID and actual start time."""
+
     run_id: UUID
     start: float
 
 
 class ForecastWorker(Protocol):
-    async def prepare(self, clip: bytes, start: float | None, encoder: EncoderConfig) -> tuple[bytes, float] | str: ...
+    """Submit forecasts and poll by call ID. Pending calls return None and failed calls raise an exception."""
 
-    async def submit(self, context: bytes, options: ForecastOptions) -> str: ...
-    async def result(self, call_id: str) -> bytes | None: ...
-    async def cancel(self, call_id: str) -> None: ...
-    async def commit(self) -> None: ...
+    async def prepare(self, clip: bytes, start: float | None, encoder: EncoderConfig) -> tuple[bytes, float] | str:
+        """Return serialized observations and a start time in seconds, or a displayable error."""
+        ...
+
+    async def submit(self, context: bytes, options: ForecastOptions) -> str:
+        """Queue a job and return its ID."""
+        ...
+
+    async def result(self, call_id: str) -> bytes | None:
+        """Return bytes when ready, otherwise None."""
+        ...
+
+    async def cancel(self, call_id: str) -> None:
+        """Cancel a job by ID."""
+        ...
+
+    async def commit(self) -> None:
+        """Flush pending writes."""
+        ...
 
 
 class ForecastRun(BaseModel):
+    """Saved run and worker status."""
+
     run_id: UUID
     filename: str
     created_at: datetime
@@ -148,12 +183,16 @@ class ForecastRun(BaseModel):
 
 
 class ForecastMode(StrEnum):
+    """Which forecast to display."""
+
     stereo = "stereo"
     muted = "muted"
     vjepa = "vjepa"
 
 
 class LatentPanel(TypedDict):
+    """Frame strip and optional turn angle."""
+
     title: str
     grid_size: int
     frame_count: int
@@ -164,6 +203,8 @@ class LatentPanel(TypedDict):
 
 
 class LatentPreview(TypedDict):
+    """Frame strips and per-frame audio feature levels for the browser player."""
+
     panels: list[LatentPanel]
     steps: int
     steps_per_second: int
@@ -172,10 +213,14 @@ class LatentPreview(TypedDict):
 
 
 class HubEncoderConfig(BaseModel):
+    """Encoder section of the Hub config."""
+
     encoder: EncoderConfig
 
 
 class CameraSettings(BaseModel):
+    """Replay camera settings."""
+
     image_size: int = 256
     field_of_view_degrees: float = 76.0
     action_degrees: tuple[float, float, float] = (-48.0, 0.0, 48.0)
@@ -183,6 +228,8 @@ class CameraSettings(BaseModel):
 
 
 class PanoramaSample(BaseModel):
+    """Camera heading, cutoff time and audio channel order for a panorama."""
+
     cutoff: float = 1.0
     heading: float = 0.0
     panorama_size: tuple[int, int] = (360, 720)
@@ -190,6 +237,8 @@ class PanoramaSample(BaseModel):
 
 
 class PlaybackPreset(BaseModel):
+    """Demo clip with preset options."""
+
     slug: str
     title: str
     settings: dict[str, str]
@@ -201,9 +250,12 @@ class PlaybackPreset(BaseModel):
 
 
 class ReplayAssets(BaseModel):
+    """Local replay files."""
+
     directory: Path
 
     def footage(self) -> Mapping[str, Path]:
+        """Look up replay files by name."""
         return {
             "ambulance": self.directory / "ambulance.mp4",
             "ambulance-policy": self.directory / "ambulance-policy.mp4",
@@ -219,6 +271,7 @@ class ReplayAssets(BaseModel):
         }
 
     def hut(self) -> PlaybackPreset:
+        """Settings for the gameplay clip."""
         return PlaybackPreset(
             slug="hut-demo",
             title="Hut demo",
@@ -236,6 +289,7 @@ class ReplayAssets(BaseModel):
         )
 
     def playback_presets(self) -> tuple[PlaybackPreset, ...]:
+        """Return presets with footage available on disk."""
         cutoff = PanoramaSample().cutoff
         presets = (
             self.hut(),

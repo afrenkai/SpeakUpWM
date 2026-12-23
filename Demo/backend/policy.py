@@ -11,11 +11,20 @@ from SpeakUp.stage3.models.turn import TurnActor, preview_turns
 
 
 def forecast_snapshot(model_path: str, revision: str | None) -> Path:
+    """Fetch just the config and weights."""
     return Path(snapshot_download(model_path, revision=revision, allow_patterns=["config.json", "model.safetensors"]))
 
 
 class LivePolicy:
+    """Use the world model to preview candidate turns for the trained actor."""
+
     def __init__(self, directory: Path, world: Path, device: torch.device) -> None:
+        """
+        Load both models and check the control layout.
+
+        Raises:
+            ValueError: If the actor and world model use different control layouts.
+        """
         self.model = SpeakUp.from_stage2_checkpoint(world).requires_grad_(False).to(device)
         actor, self.settings = TurnActor.from_checkpoint(directory / "model.safetensors", self.model.encoder_config)
         if self.settings.fit.recorded_controls != self.model.predictor.control_settings:
@@ -32,6 +41,17 @@ class LivePolicy:
         seed: int,
         compare: bool,
     ) -> dict[str, Tensor]:
+        """
+        Choose a turn for each audio condition using the same random seed.
+
+        @param: frames - RGB frames for one opening. (Tensor)
+        @param: waveform - Four-channel audio covering the opening. (Tensor)
+        @param: seed - Noise seed shared across audio conditions. (int)
+        @param: compare - Whether to repeat the prediction with muted audio. (bool)
+
+        Returns:
+            dict[str, Tensor] - Turn angles and signed action codes keyed by audio condition.
+        """
         config = self.model.encoder_config
         size = (config.image_size, config.image_size)
         pixels = frames.to(self.device)

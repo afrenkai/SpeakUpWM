@@ -17,6 +17,16 @@ from SpeakUp.stage3.training.grpo import clipped_loss, sample_turns
 
 @torch.no_grad()
 def encode_opening(model: SpeakUp, batch: dict[str, Tensor]) -> tuple[Tensor, Tensor, Tensor]:
+    """
+    Encode the opening and move target angles to the same device.
+
+    @param: model - Frozen model used to encode the observation. (SpeakUp)
+    @param: batch - Opening frames, waveforms and target angles. (dict[str, Tensor])
+
+    Returns:
+        tuple[Tensor, Tensor, Tensor] - Video features, audio features and endpoint angles on the model
+        device.
+    """
     device = model.audio_mask.device
     video, audio = model.encoder.encode_latents(batch["frames"].to(device), batch["waveform"].to(device))
     return *model.normalizer(video, audio), batch["endpoint"].to(device)
@@ -24,6 +34,17 @@ def encode_opening(model: SpeakUp, batch: dict[str, Tensor]) -> tuple[Tensor, Te
 
 @torch.no_grad()
 def validate(model: SpeakUp, actor: TurnActor, loader: DataLoader, settings: PolicyRun) -> dict[str, float]:
+    """
+    Return the fraction of targets visible after each camera strategy by comparing a stationary camera with the full actor, the muted actor and the actor without previews.
+
+    @param: model - Frozen model used to generate turn previews. (SpeakUp)
+    @param: actor - Camera policy to score. (TurnActor)
+    @param: loader - Batches of held-out openings and target positions. (DataLoader)
+    @param: settings - Field of view, action limits and sampling seed. (PolicyRun)
+
+    Returns:
+        dict[str, float] - Mean visibility for each camera strategy.
+    """
     actor.eval()
     scores: dict[str, list[Tensor]] = {"hold": [], "policy": [], "muted": [], "without_previews": []}
     maximum = settings.data.training_turn_degrees[1]
@@ -40,6 +61,16 @@ def validate(model: SpeakUp, actor: TurnActor, loader: DataLoader, settings: Pol
 
 
 def train(settings: PolicyRun) -> None:
+    """
+    Train the turn-selection actor in two stages while keeping the pretrained forecast model frozen.
+
+    First, warm up the actor using annotated source bearings as supervision. Then, refine its turning policy using sampled groups of camera turns and their rewards, encouraging actions that bring the source into view.
+
+    @param: settings - Stage-two checkpoint, training schedule and policy settings. (PolicyRun)
+
+    Returns:
+        None - The trained actor is saved for later inference.
+    """
     policy = settings.policy
     torch.manual_seed(settings.fit.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

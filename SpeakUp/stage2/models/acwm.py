@@ -1,3 +1,5 @@
+"""Adapt attention projections and train the predictor to distinguish alternative turns."""
+
 import torch
 from beartype import beartype
 from einops import rearrange
@@ -9,7 +11,21 @@ from SpeakUp.stage2.models.spatial import pairwise_mae
 
 
 class LowRankProjection(nn.Module):
+    """Add a trainable low-rank correction to a frozen projection.
+
+    The correction starts at zero so inserting the adapter preserves the pretrained output.
+    """
+
     def __init__(self, projection: nn.Linear, rank: int) -> None:
+        """
+        Start with a zero update.
+
+        @param: projection - Frozen linear layer to adapt. (nn.Linear)
+        @param: rank - Width of the intermediate low-rank projection. (int)
+
+        Returns:
+            None
+        """
         super().__init__()
         self.base = projection.requires_grad_(False)
         self.down = nn.Linear(projection.in_features, rank, bias=False)
@@ -17,10 +33,20 @@ class LowRankProjection(nn.Module):
         nn.init.zeros_(self.up.weight)
 
     def forward(self, tokens: Tensor) -> Tensor:
+        """
+        Add the learned correction to the base output.
+
+        @param: tokens - Input features for the frozen and trainable paths. (Tensor)
+
+        Returns:
+            Tensor - Base projection plus the learned correction.
+        """
         return self.base(tokens) + self.up(self.down(tokens))
 
 
 class ActionConditionedTraining(SpeakUp):
+    """Flow matching with optional turn ranking."""
+
     turn_steps: int
     ranking_weight: float
     ranking_temperature: float
@@ -33,6 +59,17 @@ class ActionConditionedTraining(SpeakUp):
         controls: Float[Tensor, "batch time axis"],
         triplets: Int64[Tensor, "scene 3"],
     ) -> dict[str, Tensor]:
+        """
+        Add ranking loss for complete triplets.
+
+        @param: video - Normalized patch sequences. (Tensor)
+        @param: audio - Normalized audio sequences. (Tensor)
+        @param: controls - Per-frame action vectors. (Tensor)
+        @param: triplets - Row indices of complete turn groups. (Tensor)
+
+        Returns:
+            dict[str, Tensor] - Combined training loss and its reported components.
+        """
         outputs = super().forward(video, audio, controls)
         if self.ranking_weight and len(triplets):
             ranking = self.rank_turns(video.float(), audio.float(), controls, triplets)
@@ -41,10 +78,25 @@ class ActionConditionedTraining(SpeakUp):
         return outputs
 
     def rank_turns(self, video: Tensor, audio: Tensor, controls: Tensor, triplets: Tensor) -> Tensor:
+        """
+        Score each predicted turn against all three recorded views at the turn endpoint.
+
+        Reuse the opening and initial noise across each triplet. Treat negative patch error as a
+        classification score, with the matching branch as the correct class.
+
+        @param: video - Encoded video for all branches. (Tensor)
+        @param: audio - Encoded sound for all branches. (Tensor)
+        @param: controls - Actions spanning the opening and turn. (Tensor)
+        @param: triplets - Row indices of left, hold and right branches. (Tensor)
+
+        Returns:
+            Tensor - Scalar cross-entropy loss for matching predicted turns to recorded endpoints.
+        """
         boundary = self.context_steps
         openings = triplets[:, 0]
         branches = triplets.flatten()
         shared = openings.repeat_interleave(3)
+        # Hold the initial noise fixed across branches so the ranking signal isolates the turn.
         video_noise = torch.randn_like(video[openings, boundary:]).repeat_interleave(3, dim=0)
         audio_noise = torch.randn_like(audio[openings, boundary:]).repeat_interleave(3, dim=0)
         video_velocity = self.predictor(

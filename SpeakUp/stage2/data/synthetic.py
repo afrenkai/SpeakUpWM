@@ -1,3 +1,5 @@
+"""Render repeatable camera views and stereo waveforms for a stationary sound source."""
+
 import numpy as np
 import torch
 from jaxtyping import Float
@@ -12,10 +14,26 @@ def box_intersection(
     lower: NDArray[np.float64],
     upper: NDArray[np.float64],
 ) -> tuple[NDArray[np.float64], NDArray[np.intp]]:
+    """
+    Return the distance and face axis of the first box intersection along each ray.
+
+    A miss has infinite distance, so the nearest visible surface can be selected with a minimum over the
+    scene's boxes.
+
+    @param: origin - Camera position in world coordinates. (NDArray[np.float64])
+    @param: rays - Direction vectors from the camera. (NDArray[np.float64])
+    @param: lower - Minimum box coordinates. (NDArray[np.float64])
+    @param: upper - Maximum box coordinates. (NDArray[np.float64])
+
+    Returns:
+        tuple[NDArray[np.float64], NDArray[np.intp]] - First-hit distances and intersected face axes for
+        each ray.
+    """
     parallel = np.abs(rays) < 1e-10
     inverse = np.divide(1.0, rays, out=np.zeros_like(rays), where=~parallel)
     from_lower = (lower - origin) * inverse
     from_upper = (upper - origin) * inverse
+    # A parallel ray places no bound on distance unless its origin lies outside that slab.
     near = np.where(parallel, -np.inf, np.minimum(from_lower, from_upper))
     far = np.where(parallel, np.inf, np.maximum(from_lower, from_upper))
     entrance, exit_distance = near.max(axis=-1), far.min(axis=-1)
@@ -34,6 +52,25 @@ def render_view(
     fov_degrees: float,
     source_bearing: float | None = None,
 ) -> NDArray[np.uint8]:
+    """
+    Render a square RGB view of the room at a given yaw in degrees.
+
+    Reuse the scene seed across headings to keep the furniture and surface details fixed. The source
+    bearing places the visible marker in the room independently of the camera direction.
+
+    @param: scene_seed - Seed fixing the room layout. (int)
+    @param: yaw_degrees - Camera yaw in degrees. (float)
+    @param: image_size - Width and height in pixels. (int)
+    @param: fov_degrees - Camera field of view in degrees. (float)
+    @param: source_bearing - World-space angle of the sound source in degrees. (float | None)
+
+    Returns:
+        NDArray[np.uint8] - Square RGB image with byte-valued pixels.
+
+    Raises:
+        ValueError: If the image size is nonpositive or the field of view falls outside the open
+            interval from 0 to 180 degrees.
+    """
     if image_size < 1 or not 0.0 < fov_degrees < 180.0:
         raise ValueError("Use a positive image size and a field of view between 0 and 180 degrees.")
     rng = np.random.default_rng(scene_seed)
@@ -120,6 +157,23 @@ def render_stereo(
     samples_per_frame: int,
     settings: SyntheticAcousticsConfig,
 ) -> Float[Tensor, "2 samples"]:
+    """
+    Render a looping mono signal at the left and right ears of a turning listener.
+
+    Headings and source bearing are in degrees. Interpolate the heading at audio sample times so the ear
+    delays and gains change smoothly between frames. Return two channels with one block of samples per
+    heading.
+
+    @param: mono - Mono waveform to loop. (NDArray[np.floating])
+    @param: headings - Camera yaw in degrees at each frame. (NDArray[np.floating])
+    @param: bearing - Source angle in degrees. (float)
+    @param: rate - Audio samples per second. (int)
+    @param: samples_per_frame - Audio samples in one frame interval. (int)
+    @param: settings - Ear spacing, level difference and sound speed. (SyntheticAcousticsConfig)
+
+    Returns:
+        Tensor - Left and right waveforms with shape (2, samples).
+    """
     samples = np.arange(len(headings) * samples_per_frame, dtype=np.float64)
     angles = np.interp(samples, np.arange(len(headings)) * samples_per_frame, headings)
     lateral = np.sin(np.deg2rad(bearing - angles))

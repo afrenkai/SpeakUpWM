@@ -1,3 +1,5 @@
+"""Fine-tune the predictor on recorded controls and alternative views of the same scene."""
+
 import argparse
 import os
 from math import ceil
@@ -19,6 +21,17 @@ from SpeakUp.stage2.models.acwm import ActionConditionedTraining, LowRankProject
 
 
 def flatten_branches(rows: list[dict[str, Tensor]]) -> dict[str, Tensor]:
+    """
+    Stack views and keep the row indices of each triplet.
+
+    For a batch with one ordinary clip, a three-way turn and another clip, the five output rows contain
+    one triplet at indices 1, 2 and 3. Only those rows enter the ranking loss.
+
+    @param: rows - Samples with one or three branches. (list[dict[str, Tensor]])
+
+    Returns:
+        dict[str, Tensor] - Flattened batch and row indices for complete turn triplets.
+    """
     counts = torch.tensor([len(row["actions"]) for row in rows])
     starts = (counts.cumsum(0) - counts)[counts == 3]
     batch = {key: torch.cat([row[key] for row in rows]) for key in ("frames", "waveform", "actions")}
@@ -27,6 +40,8 @@ def flatten_branches(rows: list[dict[str, Tensor]]) -> dict[str, Tensor]:
 
 
 class StreamingTrainer(Trainer):
+    """Encode raw clips during training and keep related turns together for the ranking loss."""
+
     context_audio_dropout: float
 
     def compute_loss(
@@ -36,6 +51,21 @@ class StreamingTrainer(Trainer):
         return_outputs: bool = False,
         num_items_in_batch: Tensor | int | None = None,
     ) -> Tensor | tuple[Tensor, dict[str, Tensor]]:
+        """
+        Compute the forecast loss and any turn-ranking term from a batch of raw clips.
+
+        Draw one audio dropout decision per opening. Otherwise the ranker could distinguish branches by
+        which one was muted before the turn.
+
+        @param: model - Action-conditioned training module. (nn.Module)
+        @param: inputs - Flattened clips, controls and triplet indices. (dict[str, Tensor])
+        @param: return_outputs - Include individual loss components in the result. (bool)
+        @param: num_items_in_batch - Optional batch count supplied by the trainer. (Tensor | int | None)
+
+        Returns:
+            Tensor | tuple[Tensor, dict[str, Tensor]] - Scalar loss, paired with the output mapping when
+            requested.
+        """
         with torch.no_grad():
             video, audio = self.model.encoder.encode_latents(inputs["frames"], inputs["waveform"])
             video, audio = self.model.normalizer(video, audio)
@@ -49,6 +79,15 @@ class StreamingTrainer(Trainer):
 
 
 def full_optimizer(model: SpeakUp, settings: FineTuneConfig) -> torch.optim.AdamW:
+    """
+    Group predictor weights by learning rate.
+
+    @param: model - Forecast model to update. (SpeakUp)
+    @param: settings - Learning rates for each parameter group. (FineTuneConfig)
+
+    Returns:
+        torch.optim.AdamW - AdamW optimizer for full fine-tuning.
+    """
     model.encoder.requires_grad_(False)
     rates = {
         "control": settings.control_learning_rate or settings.learning_rate,
@@ -78,6 +117,21 @@ def full_optimizer(model: SpeakUp, settings: FineTuneConfig) -> torch.optim.Adam
 def configure_optimizer(
     model: SpeakUp, settings: FineTuneConfig, arguments: TrainingArguments
 ) -> torch.optim.Optimizer | None:
+    """
+    Select trainable layers and set up the optimizer.
+
+    @param: model - Model whose trainable parameters are selected in place. (SpeakUp)
+    @param: settings - Adapter and learning-rate settings. (FineTuneConfig)
+    @param: arguments - Trainer arguments specifying the device. (TrainingArguments)
+
+    Returns:
+        torch.optim.Optimizer | None - Configured optimizer, or None to let the trainer optimize the
+        adapter.
+
+    Raises:
+        ValueError: If attention adaptation is enabled without adapter mode and a video projection
+            rate.
+    """
     if settings.attention_rank and (not settings.adapter_only or settings.video_projection_learning_rate is None):
         raise ValueError("Attention adaptation requires adapter_only and a video projection learning rate.")
     if not settings.adapter_only:
@@ -107,6 +161,15 @@ def configure_optimizer(
 
 
 def save_adapter(model: SpeakUp, settings: FineTuneConfig) -> None:
+    """
+    Save the adapter and any tuned projections.
+
+    @param: model - Fine-tuned model. (SpeakUp)
+    @param: settings - Output directory and enabled projection updates. (FineTuneConfig)
+
+    Returns:
+        None - The adapter is written to the configured output directory.
+    """
     if settings.video_projection_learning_rate is None:
         save_model(model.predictor.control_adapter, settings.output / "control-adapter.safetensors")
         return
@@ -125,6 +188,22 @@ def train_world_model(
     training: Dataset[dict[str, Tensor]],
     validation: Dataset[dict[str, Tensor]] | None = None,
 ) -> None:
+    """
+    Fine-tune the base model and save weights or adapters.
+
+    @param: settings - Fine-tuning and checkpoint settings. (FineTuneConfig)
+    @param: original - Original pretraining configuration. (PretrainConfig)
+    @param: turn_steps - Number of frames over which the camera moves. (int)
+    @param: training - Training clips with controls. (Dataset[dict[str, Tensor]])
+    @param: validation - Optional held-out datasets. (Dataset[dict[str, Tensor]] | None)
+
+    Returns:
+        None - The run saves its weights in the configured output directory.
+
+    Raises:
+        ValueError: If the output overlaps the base run or the projection settings require adapter
+            mode.
+    """
     if settings.output.resolve().is_relative_to(settings.checkpoint.parent.resolve()):
         raise ValueError("Use an output directory outside the source training run.")
     if settings.video_projection_learning_rate is not None and not settings.adapter_only:
@@ -213,6 +292,14 @@ def train_world_model(
 
 
 def train_stage2(settings: StageTwoConfig) -> None:
+    """
+    Build the datasets and convert epochs to steps if needed.
+
+    @param: settings - Data sources, training budget and checkpoint settings. (StageTwoConfig)
+
+    Returns:
+        None - The training run writes its results to the configured output directory.
+    """
     run = settings.fit
     original = PretrainConfig.from_checkpoint(run.checkpoint)
     original = original.model_copy(update={"encoder": settings.data.encoder_for_forecast(original.encoder)})

@@ -1,3 +1,5 @@
+"""Select panoramic recordings and locate annotated sound events suitable for a camera turn."""
+
 import csv
 from collections import defaultdict
 from dataclasses import dataclass
@@ -7,18 +9,24 @@ import numpy as np
 
 @dataclass(frozen=True)
 class TurnWindow:
+    """Cutoff in seconds and heading in degrees."""
+
     cutoff: float
     heading: float
 
 
 @dataclass(frozen=True)
 class SourceWindow(TurnWindow):
+    """Opening cutoff and heading together with the target's final angles relative to that heading."""
+
     endpoint_bearing: float
     endpoint_elevation: float
 
 
 @dataclass(frozen=True)
 class StarssRecording:
+    """Files and room ID for one recording."""
+
     metadata: Path
     video: Path
     audio: Path
@@ -27,6 +35,14 @@ class StarssRecording:
 
 
 def evaluation_names(root: Path) -> dict[str, Path]:
+    """
+    Map test IDs back to the original filenames.
+
+    @param: root - Dataset root containing the evaluation metadata. (Path)
+
+    Returns:
+        dict[str, Path] - Evaluation IDs mapped to original recording paths.
+    """
     with (root / "metadata_eval_map_to_original_filenames.txt").open() as mapping:
         return {
             f"mix{int(row[0]):03d}": Path(row[1].strip())
@@ -36,6 +52,17 @@ def evaluation_names(root: Path) -> dict[str, Path]:
 
 
 def media_files(root: Path, split: str, kind: str, suffix: str) -> dict[str, Path]:
+    """
+    Index files by stem.
+
+    @param: root - Recording root. (Path)
+    @param: split - Dataset partition. (str)
+    @param: kind - Media category to index. (str)
+    @param: suffix - File extension to select. (str)
+
+    Returns:
+        dict[str, Path] - Recording stems mapped to matching paths.
+    """
     partition = "eval" if split == "test" else "dev"
     folders = (root / f"{kind}_{partition}", root / split)
     return {
@@ -44,6 +71,20 @@ def media_files(root: Path, split: str, kind: str, suffix: str) -> dict[str, Pat
 
 
 def choose_recordings(root: Path, split: str, count: int, seed: int) -> list[StarssRecording]:
+    """
+    Cycle through rooms with matching video, audio and labels.
+
+    @param: root - Dataset root. (Path)
+    @param: split - Recording partition. (str)
+    @param: count - Requested recording count. (int)
+    @param: seed - Seed for sampling rooms and recordings. (int)
+
+    Returns:
+        list[StarssRecording] - Recordings with matched media and annotations.
+
+    Raises:
+        ValueError: If no complete recordings were found for this split.
+    """
     if split == "test":
         metadata = (root / "metadata_eval").glob("*.csv")
         originals = evaluation_names(root)
@@ -81,6 +122,14 @@ def choose_recordings(root: Path, split: str, count: int, seed: int) -> list[Sta
 
 
 def angle(degrees: float) -> float:
+    """
+    Wrap an angle in degrees to the half-open interval [-180, 180).
+
+    @param: degrees - Signed angle in degrees. (float)
+
+    Returns:
+        float - Equivalent angle from -180 inclusive to 180 exclusive.
+    """
     return (degrees + 180) % 360 - 180
 
 
@@ -93,12 +142,33 @@ def starss_windows(
     budget: int,
     random: np.random.Generator,
 ) -> list[SourceWindow]:
-    """STARSS23 annotations use 100 ms ticks and positive azimuth to the left."""
+    """
+    Find cutoffs where one source stays isolated through the end of the turn.
+
+    Check the four annotation ticks before each cutoff as well as the turn itself. The source identity
+    must stay fixed and its bearing must remain within 15 degrees of the cutoff bearing. Turn duration
+    must align with the 10 Hz labels.
+
+    @param: recording - Recording with event annotations. (StarssRecording)
+    @param: earliest - Inclusive lower cutoff in seconds. (float)
+    @param: latest - Exclusive upper cutoff in seconds. (float)
+    @param: turn_seconds - Time from cutoff to the scored endpoint in seconds. (float)
+    @param: spacing - Minimum separation between cutoffs in seconds. (float)
+    @param: budget - Requested number of cases. (int)
+    @param: random - Generator for selecting cutoffs and camera offsets. (np.random.Generator)
+
+    Returns:
+        list[SourceWindow] - Selected openings with source angles at the turn endpoint.
+
+    Raises:
+        ValueError: If the turn duration is not a whole number of annotation ticks.
+    """
     points: dict[int, list[tuple[int, int, float, float]]] = defaultdict(list)
     with recording.metadata.open() as annotations:
         for row in csv.reader(annotations):
             if len(row) >= 5:
                 frame, event, identity, azimuth, elevation = row[:5]
+                # STARSS23 measures positive azimuth to the left. Camera yaw increases to the right.
                 points[int(frame)].append((int(event), int(identity), -float(azimuth), float(elevation)))
     turn_ticks = round(turn_seconds * 10)
     if not np.isclose(turn_ticks, turn_seconds * 10):
@@ -125,6 +195,7 @@ def starss_windows(
             break
     windows = []
     for frame, bearing in sorted(cuts):
+        # Sample left, central and right starting offsets for test coverage.
         offsets = (-random.uniform(51, 76), random.uniform(-17, 17), random.uniform(51, 76))
         if recording.split != "test":
             offsets = (random.choice(offsets),)

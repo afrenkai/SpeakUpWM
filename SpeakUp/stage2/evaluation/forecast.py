@@ -1,3 +1,5 @@
+"""Compare predictions for the same camera movement with and without recorded sound."""
+
 import argparse
 import json
 from collections import defaultdict
@@ -17,6 +19,15 @@ from SpeakUp.stage2.models.spatial import pairwise_mae
 
 
 def encode_case(clip: dict[str, Tensor], model: SpeakUp) -> tuple[Tensor, Tensor, Tensor]:
+    """
+    Encode all branches and move controls to the model device.
+
+    @param: clip - Branches containing frames, audio and actions. (dict[str, Tensor])
+    @param: model - Model providing the encoder and device. (SpeakUp)
+
+    Returns:
+        tuple[Tensor, Tensor, Tensor] - Normalized video, audio and controls on the model device.
+    """
     device = model.audio_mask.device
     video, audio = model.encoder.encode_latents(clip["frames"].to(device), clip["waveform"].to(device))
     return *model.normalizer(video, audio), clip["actions"].to(device)
@@ -34,7 +45,23 @@ def paired_audio_forecasts(
 ) -> tuple[
     Float[Tensor, "candidate future patch video_feature"], Float[Tensor, "candidate future patch video_feature"]
 ]:
-    """Compare candidate actions from one shared opening with matched noise across actions and audio conditions."""
+    """
+    Predict video for every candidate action with the opening audio enabled and muted.
+
+    Use the first branch as the common opening. All candidates and both audio conditions start from the
+    same video and audio noise, so random sampling cannot favor one turn.
+
+    @param: model - Forecast model. (SpeakUp)
+    @param: video - Patch features for the candidate branches. (Tensor)
+    @param: audio - Aligned sound features. (Tensor)
+    @param: controls - Controls spanning the opening and each proposed turn. (Tensor)
+    @param: seed - Noise seed shared by all candidates. (int)
+    @param: steps - Euler updates per forecast. (int)
+
+    Returns:
+        tuple[Tensor, Tensor] - Video predictions with observed audio and with audio masked, in that
+        order.
+    """
     context = model.context_steps
     candidates = len(controls)
     generator = torch.Generator(device=video.device).manual_seed(seed)
@@ -63,6 +90,20 @@ def paired_audio_forecasts(
 
 @torch.inference_mode()
 def evaluate_panorama(model: SpeakUp, dataset: StageTwoSource, settings: StageTwoConfig) -> dict[str, object]:
+    """
+    Measure endpoint error and turn retrieval across scenes.
+
+    At the last turning frame, compare each prediction to all three recorded views. The diagonal gives
+    the errors for the requested turns. Retrieval counts how often the closest view is the requested
+    one.
+
+    @param: model - Model to evaluate. (SpeakUp)
+    @param: dataset - Matched camera branches grouped by room. (StageTwoSource)
+    @param: settings - Turn endpoint, solver and bootstrap settings. (StageTwoConfig)
+
+    Returns:
+        dict[str, object] - Endpoint errors, retrieval scores and room-level uncertainty estimates.
+    """
     context = model.context_steps
     endpoint = settings.data.turn_steps - 1
     rooms = []
@@ -98,6 +139,22 @@ def evaluate_panorama(model: SpeakUp, dataset: StageTwoSource, settings: StageTw
 
 @torch.inference_mode()
 def evaluate_game_goals(model: SpeakUp, dataset: StageTwoSource, settings: StageTwoConfig) -> dict[str, object]:
+    """
+    Test whether the recorded controls best predict the last gameplay frame.
+
+    Skip clips with too little movement. The margin is the better of the hold and reverse errors minus the
+    recorded action's error. Only a strictly positive margin counts as a win.
+
+    @param: model - Model to evaluate. (SpeakUp)
+    @param: dataset - Gameplay clips with recorded controls. (StageTwoSource)
+    @param: settings - Motion thresholds and solver settings. (StageTwoConfig)
+
+    Returns:
+        dict[str, object] - Case count, action labels, success counts and mean margins by audio condition.
+
+    Raises:
+        ValueError: If no held-out clip has enough movement to evaluate.
+    """
     boundary = model.context_steps
     margins: dict[str, list[float]] = {"stereo": [], "muted": []}
     for index in range(len(dataset)):
@@ -129,6 +186,15 @@ def evaluate_game_goals(model: SpeakUp, dataset: StageTwoSource, settings: Stage
 
 
 def evaluate_stage2(settings: StageTwoConfig, split: str = "test") -> None:
+    """
+    Print panorama and optional gameplay metrics.
+
+    @param: settings - Checkpoint, datasets and evaluation parameters. (StageTwoConfig)
+    @param: split - Partition to score. (str)
+
+    Returns:
+        None - The evaluation results are printed to standard output.
+    """
     fitted = settings.fit.output
     model = SpeakUp.from_stage2_checkpoint(fitted, settings.fit.checkpoint).cuda()
     results = {

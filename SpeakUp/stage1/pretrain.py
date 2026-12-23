@@ -27,12 +27,32 @@ from SpeakUp.stage1.clips import build_evaluation_datasets, build_training_datas
 
 
 class WindowBuffer:
+    """Mix paired video and audio windows across successive training batches"""
+
     def __init__(self, capacity: int, seed: int) -> None:
+        """
+        Set seed for the shuffler
+
+        @param: capacity - Number of windows to accumulate before removing draws. (int)
+        @param: seed - Seed for the shared shuffle order. (int)
+
+        Returns:
+            None
+        """
         self.capacity = capacity
         self.generator = torch.Generator().manual_seed(seed)
         self.stored: dict[str, Tensor] = {}
 
     def exchange(self, windows: dict[str, Tensor], count: int) -> dict[str, Tensor]:
+        """
+        Draw a batch with the same shuffle order for every tensor. While the buffer fills, sampled windows stay available for later draws. Once it starts a call at capacity, only the unsampled windows carry over.
+
+        @param: windows - New tensors sharing a leading window axis. (dict[str, Tensor])
+        @param: count - Number of windows to draw. (int)
+
+        Returns:
+            dict[str, Tensor] - Aligned tensors selected with the same permutation.
+        """
         warming = not self.stored or len(self.stored["video"]) < self.capacity
         if self.stored:
             windows = {name: torch.cat((self.stored[name], values)) for name, values in windows.items()}
@@ -46,15 +66,38 @@ class WindowBuffer:
 
 
 class TrainingCallback(TrainerCallback):
+
     def __init__(
         self, model: nn.Module, averaged: AveragedModel | None, milestone_steps: int | None, device: torch.device
     ) -> None:
+        """
+        Track the model and its moving average.
+
+        @param: model - Live training model. (nn.Module)
+        @param: averaged - Optional moving-average copy. (AveragedModel | None)
+        @param: milestone_steps - Interval between milestone copies, or None to disable them. (int | None)
+        @param: device - Device for training statistics. (torch.device)
+
+        Returns:
+            None
+        """
         self.model, self.averaged, self.milestone_steps = model, averaged, milestone_steps
         self.skipped = torch.zeros((), dtype=torch.int64, device=device)
 
     def on_pre_optimizer_step(
         self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **settings: object
     ) -> None:
+        """
+        Zero gradients if the norm isn't finite
+
+        @param: args - Trainer arguments. (TrainingArguments)
+        @param: state - Current training progress. (TrainerState)
+        @param: control - Trainer callback control flags. (TrainerControl)
+        @param: settings - Additional objects supplied by the trainer. (object)
+
+        Returns:
+            None - Gradient changes apply to the pending optimizer step.
+        """
         gradients = [parameter.grad for parameter in self.model.parameters() if parameter.grad is not None]
         finite = torch.isfinite(torch.stack(torch._foreach_norm(gradients)).float().sum())
         for gradient in gradients:
@@ -64,12 +107,34 @@ class TrainingCallback(TrainerCallback):
     def on_step_end(
         self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **settings: object
     ) -> None:
+        """
+        Update the moving average
+
+        @param: args - Trainer arguments. (TrainingArguments)
+        @param: state - Progress after the optimizer step. (TrainerState)
+        @param: control - Trainer callback control flags. (TrainerControl)
+        @param: settings - Additional objects supplied by the trainer. (object)
+
+        Returns:
+            None - The callback updates the averaged weights when enabled.
+        """
         if self.averaged is not None:
             self.averaged.update_parameters(self.model)
 
     def on_save(
         self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **settings: object
     ) -> None:
+        """
+        Save averaged weights and milestone
+
+        @param: args - Trainer arguments including the output directory. (TrainingArguments)
+        @param: state - Progress identifying the checkpoint step. (TrainerState)
+        @param: control - Trainer callback control flags. (TrainerControl)
+        @param: settings - Additional objects supplied by the trainer. (object)
+
+        Returns:
+            None - Extra checkpoint files are written only when configured.
+        """
         if self.averaged is None or not state.is_world_process_zero:
             return
         checkpoint = Path(args.output_dir) / f"checkpoint-{state.global_step}"
@@ -93,6 +158,19 @@ class WorldModelTrainer(Trainer):
         milestone_steps: int | None,
         **settings: object,
     ) -> None:
+        """
+        Set up the encoder, buffer and callbacks.
+
+        @param: arguments - Positional arguments forwarded to Trainer. (object)
+        @param: window_stride - Frames between consecutive window starts. (int)
+        @param: buffer - Shuffle buffer shared across training batches. (WindowBuffer)
+        @param: averaged - Optional moving-average model. (AveragedModel | None)
+        @param: milestone_steps - Interval between milestone checkpoints. (int | None)
+        @param: settings - Remaining keyword arguments forwarded to Trainer. (object)
+
+        Returns:
+            None
+        """
         super().__init__(*arguments, **settings)
         self.encoder, self.buffer = self.model.encoder, buffer
         self.window_stride = window_stride
@@ -109,6 +187,20 @@ class WorldModelTrainer(Trainer):
         return_outputs: bool = False,
         num_items_in_batch: Tensor | int | None = None,
     ) -> Tensor:
+        """
+        Encode the video once and skip padded windows.
+
+        Overlapping windows share encoded image patches. Audio gets split before encoding because each
+        window has its own cutoff between observed and future samples.
+
+        @param: model - Predictor being optimized. (nn.Module)
+        @param: inputs - Decoded segments and optional valid window counts. (dict[str, Tensor])
+        @param: return_outputs - Trainer compatibility flag, unused here. (bool)
+        @param: num_items_in_batch - Optional trainer batch count, unused here. (Tensor | int | None)
+
+        Returns:
+            Tensor - Combined audio and video loss for the selected windows.
+        """
         with torch.no_grad(), torch.autocast(self.args.device.type, dtype=torch.bfloat16, enabled=self.args.bf16):
             config = self.encoder.config
             frames, stride, samples = config.total_frames, self.window_stride, config.samples_per_frame
@@ -118,6 +210,7 @@ class WorldModelTrainer(Trainer):
             video = rearrange(video, "batch window patch feature time -> (window batch) time patch feature")
             audio = rearrange(audio, "batch channel window sample -> (window batch) channel sample")
             if "windows" in inputs:
+                # The window-major mask must match the flattened (window, batch) order above.
                 valid = (torch.arange(count, device=video.device)[:, None] < inputs["windows"]).flatten()
                 video, audio = video[valid], audio[valid]
             windows = {"video": video.bfloat16(), "audio": self.encoder.encode_audio(audio).bfloat16()}
@@ -132,6 +225,15 @@ class WorldModelTrainer(Trainer):
         return outputs["loss"]
 
     def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
+        """
+        Log per-modality losses and training stats.
+
+        @param: logs - Metrics to augment with training statistics. (dict[str, float])
+        @param: start_time - Optional timestamp for the trainer's runtime accounting. (float | None)
+
+        Returns:
+            None - The trainer receives the augmented metrics.
+        """
         eval_keys = (key for key in logs if key.startswith("eval") and key.endswith("_loss"))
         loss_key = "loss" if "loss" in logs else next(eval_keys, None)
         if loss_key:
@@ -153,6 +255,15 @@ class WorldModelTrainer(Trainer):
         super().log(logs, start_time)
 
     def evaluate(self, *arguments: object, **settings: object) -> dict[str, float]:
+        """
+        Restart the evaluation seed sequence.
+
+        @param: arguments - Positional arguments passed to the trainer's evaluation loop. (object)
+        @param: settings - Evaluation overrides passed to the trainer. (object)
+
+        Returns:
+            dict[str, float] - Metrics reported by the evaluation loop.
+        """
         self.evaluation_batches = 0
         return super().evaluate(*arguments, **settings)
 
@@ -163,6 +274,19 @@ class WorldModelTrainer(Trainer):
         prediction_loss_only: bool,
         ignore_keys: list[str] | None = None,
     ) -> tuple[Tensor, None, None]:
+        """
+        Seed validation noise by batch number and restore the training RNG state afterward.
+
+        @param: model - Model under evaluation. (nn.Module)
+        @param: inputs - Decoded validation batch. (dict[str, Tensor])
+        @param: prediction_loss_only - Trainer flag accepted for compatibility, only loss is computed.
+            (bool)
+        @param: ignore_keys - Unused prediction keys supplied by the trainer. (list[str] | None)
+
+        Returns:
+            tuple[Tensor, None, None] - Detached loss followed by None placeholders for predictions and
+            labels.
+        """
         inputs = {name: tensor.to(self.args.device) for name, tensor in inputs.items()}
         devices = [self.args.device.index or 0] if self.args.device.type == "cuda" else []
         with torch.no_grad(), torch.random.fork_rng(devices=devices):
@@ -173,6 +297,15 @@ class WorldModelTrainer(Trainer):
 
 
 def build_optimizer(objective: nn.Module, config: OptimizerConfig) -> Optimizer:
+    """
+    Use AdamW or split the weights between Dion3 and AdamW.
+
+    @param: objective - Module whose trainable parameters will be updated. (nn.Module)
+    @param: config - Optimizer choice, learning rate and weight decay. (OptimizerConfig)
+
+    Returns:
+        Optimizer - Optimizer with parameter groups for the selected update rule.
+    """
     trainable = [parameter for parameter in objective.parameters() if parameter.requires_grad]
     if config.name == "adamw":
         return torch.optim.AdamW(trainable, lr=config.learning_rate, weight_decay=config.weight_decay)
@@ -190,6 +323,16 @@ def build_optimizer(objective: nn.Module, config: OptimizerConfig) -> Optimizer:
 
 
 def build_schedule(optimizer: Optimizer, config: OptimizerConfig, total_steps: int) -> LambdaLR:
+    """
+    Cosine or warmup-stable-decay schedule.
+
+    @param: optimizer - Optimizer whose rates will be adjusted. (Optimizer)
+    @param: config - Warmup, schedule and final rate settings. (OptimizerConfig)
+    @param: total_steps - Number of optimizer updates in the run. (int)
+
+    Returns:
+        LambdaLR - Learning-rate scheduler advanced once per update.
+    """
     match config.schedule:
         case "cosine":
             return get_cosine_with_min_lr_schedule_with_warmup(
@@ -206,6 +349,14 @@ def build_schedule(optimizer: Optimizer, config: OptimizerConfig, total_steps: i
 
 
 def main(config: PretrainConfig) -> None:
+    """
+    Resume the latest checkpoint if one exists.
+
+    @param: config - Validated pretraining settings, including output and resume paths. (PretrainConfig)
+
+    Returns:
+        None - The trainer writes checkpoints to the configured output directory.
+    """
     trainer_config, data = config.trainer, config.data
     windows = data.windows_per_segment(config.encoder)
     per_step = trainer_config.batch_size * windows * int(os.environ.get("WORLD_SIZE", "1"))

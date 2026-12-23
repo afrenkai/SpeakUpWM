@@ -17,11 +17,15 @@ from SpeakUp.utils.hub import SpeakUpConfig
 
 
 def cast_fp8_inputs(module: nn.Module, inputs: tuple[Tensor]) -> tuple[Tensor]:
+    """Cast to bfloat16 before the FP8 layer."""
     return (inputs[0].to(torch.bfloat16),)
 
 
 class ForecastStage:
+    """Run the stereo forecast, optional comparisons and camera policy on one device."""
+
     def __init__(self, runtime: DeploymentSettings) -> None:
+        """Set up the model and optional FP8 layers."""
         self.device = torch.device("cuda:0")
         self.model_path = runtime.model_path
         snapshot = forecast_snapshot(runtime.model_path, runtime.model_revision)
@@ -58,6 +62,7 @@ class ForecastStage:
 
     @cached_property
     def baseline(self) -> VJepa:
+        """Load the video-only model once, on the first comparison."""
         config = self.model.encoder_config
         return VJepa.from_hub(self.device, config.total_frames, config.context_frames)
 
@@ -68,6 +73,7 @@ class ForecastStage:
         waveform: Float32[Tensor, "1 4 sample"],
         options: ForecastOptions,
     ) -> dict[str, Tensor]:
+        """Run the requested comparisons on the GPU."""
         return forecast_artifact(
             self.model,
             frames.to(self.device),
@@ -77,6 +83,7 @@ class ForecastStage:
         )
 
     def warmup(self) -> None:
+        """Run two steps on dummy inputs."""
         config = self.model.encoder_config
         frames = torch.zeros(
             (1, config.context_frames, 3, config.image_size, config.image_size),
@@ -87,6 +94,17 @@ class ForecastStage:
         torch.cuda.synchronize(self.device)
 
     def generate(self, context: bytes, options: ForecastOptions) -> bytes:
+        """
+        Serialize the forecast and the settings needed to play it back.
+
+        Panoramas may include a separate crop for the camera policy.
+
+        @param: context - Safetensors payload from the clip decoder. (bytes)
+        @param: options - Sampling parameters and resolved clip offset. (ForecastOptions)
+
+        Returns:
+            bytes - Safetensors bytes containing predictions and run metadata.
+        """
         config = self.model.encoder_config
         observed = load(context)
         frames, waveform = observed["frames"], observed["waveform"]

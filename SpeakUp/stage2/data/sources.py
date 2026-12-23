@@ -1,3 +1,9 @@
+"""Build training examples from recordings, panoramic camera turns and simulated rooms.
+
+A branch is one possible continuation of an opening. Ordinary clips have one branch. A turn example has
+three, ordered left, hold and right.
+"""
+
 import argparse
 import io
 import json
@@ -24,6 +30,16 @@ from SpeakUp.stage2.models.spatial import perspective, rotate_foa
 
 
 def open_panorama(video: str | Path, waveform: str | Path, rate: int) -> tuple[VideoDecoder, AudioDecoder]:
+    """
+    Open the panorama and resample its audio.
+
+    @param: video - Panoramic video path. (str | Path)
+    @param: waveform - Matching spatial audio path. (str | Path)
+    @param: rate - Audio sampling rate in Hz. (int)
+
+    Returns:
+        tuple[VideoDecoder, AudioDecoder] - Video and audio decoders for the recording.
+    """
     camera = VideoDecoder(video, seek_mode="exact", transforms=[Resize((360, 720))])
     audio = AudioDecoder(waveform, sample_rate=rate)
     return camera, audio
@@ -38,6 +54,26 @@ def panorama_clip(
     settings: StageTwoConfig,
     opening_only: bool = False,
 ) -> dict[str, Tensor]:
+    """
+    Render the opening or all three turns. Actions are degrees per frame.
+
+    The three branches share the same opening. A 48-degree turn over four frames gives four 12-degree
+    actions, followed by zeros. Both the image crop and the sound field follow the accumulated heading.
+
+    @param: row - Cutoff and initial heading. (TurnWindow)
+    @param: camera - Panoramic video decoder. (VideoDecoder)
+    @param: audio - Aligned four-channel audio decoder. (AudioDecoder)
+    @param: config - Frame rate, resolution and observation length. (EncoderConfig)
+    @param: direction - Magnitude of the turn in degrees. (float)
+    @param: settings - Forecast length and camera geometry. (StageTwoConfig)
+    @param: opening_only - Stop at the observation cutoff. (bool)
+
+    Returns:
+        dict[str, Tensor] - Frames and waveform, with per-branch actions for full clips.
+
+    Raises:
+        ValueError: If the audio cannot be aligned to the requested video frames.
+    """
     context, future = config.context_frames, 0 if opening_only else settings.data.forecast_steps
     count = context + future
     rate = config.video_rate
@@ -92,6 +128,19 @@ def panorama_clip(
 def source_examples(
     name: str, dataset: DatasetConfig, encoder: EncoderConfig, catalogs: dict[str, Path], count: int, seed: int
 ) -> list[AVExample]:
+    """
+    Read a catalog or sample clips from the duration table.
+
+    @param: name - Source identifier. (str)
+    @param: dataset - Recording sources and sampling configuration. (DatasetConfig)
+    @param: encoder - Required clip length and sampling rates. (EncoderConfig)
+    @param: catalogs - Source-specific recording catalogs. (dict[str, Path])
+    @param: count - Requested sample count. (int)
+    @param: seed - Seed for recording selection. (int)
+
+    Returns:
+        list[AVExample] - Recording descriptors for the selected source.
+    """
     if name in catalogs:
         with catalogs[name].open() as lines:
             entries = (json.loads(line)["source"] for line in lines)
@@ -105,9 +154,26 @@ def source_examples(
 
 
 class MediaSource(ClipDataset):
+    """Recorded clips without action labels. Zero-filled controls stand in for the missing inputs."""
+
     def __init__(
         self, name: str, count: int, original: PretrainConfig, settings: StageTwoConfig, encoder: EncoderConfig
     ) -> None:
+        """
+        Skip held-out media and turn off mirroring.
+
+        @param: name - Media source identifier. (str)
+        @param: count - Number of clips to sample. (int)
+        @param: original - Pretraining source definitions. (PretrainConfig)
+        @param: settings - Recording exclusions and sampling settings. (StageTwoConfig)
+        @param: encoder - Clip shape and sampling rates. (EncoderConfig)
+
+        Returns:
+            None
+
+        Raises:
+            ValueError: If no training recording survives filtering.
+        """
         self.name, self.settings = name, settings
         examples = source_examples(
             name, original.data, encoder, settings.data.source_catalogs, count, settings.fit.seed
@@ -123,6 +189,17 @@ class MediaSource(ClipDataset):
         super().__init__(examples, config, encoder)
 
     def __getitem__(self, index: int) -> dict[str, Tensor]:
+        """
+        Fill missing actions with zeros.
+
+        @param: index - Clip draw within this source. (int)
+
+        Returns:
+            dict[str, Tensor] - Decoded clip with placeholder actions.
+
+        Raises:
+            RuntimeError: If all candidate recordings failed to decode.
+        """
         for attempt in range(self.config.attempts):
             position = index + attempt * 7919
             example = self.examples[position % len(self.examples)]
@@ -136,6 +213,21 @@ class MediaSource(ClipDataset):
 
 
 def game_controls(ticks: Table, start: float, frames: int, rate: int, minimum_ticks: int) -> Tensor | None:
+    """
+    Sum camera deltas and average movement keys per frame.
+
+    Return None if a frame has too few ticks or the player dies during the window. A movement key held
+    for half the ticks contributes 0.5 on its axis.
+
+    @param: ticks - Timestamped gameplay inputs. (Table)
+    @param: start - Clip offset in seconds. (float)
+    @param: frames - Number of video intervals. (int)
+    @param: rate - Video frames per second. (int)
+    @param: minimum_ticks - Minimum observations in every interval. (int)
+
+    Returns:
+        Tensor | None - Per-frame controls, or None for sparse ticks or a player death.
+    """
     bins = np.floor((ticks["t"].to_numpy() - start) * rate).astype(np.int64)
     indices = np.flatnonzero((bins >= 0) & (bins < frames))
     selected = bins[indices]
@@ -151,11 +243,14 @@ def game_controls(ticks: Table, start: float, frames: int, rate: int, minimum_ti
     pitch = ticks["delta_pitch"].to_numpy()[indices]
     controls = np.zeros((frames, 4), dtype=np.float32)
     np.add.at(controls, selected, np.column_stack((yaw, pitch, movement)))
+    # Angular increments add over a frame. Key states describe the fraction of ticks held.
     controls[:, 2:] /= counts[:, None]
     return torch.from_numpy(controls)
 
 
 class GameSource(ClipDataset):
+    """Sample gameplay together with the camera motion and key presses recorded during each frame."""
+
     def __init__(
         self,
         split: str,
@@ -164,6 +259,21 @@ class GameSource(ClipDataset):
         settings: StageTwoConfig,
         encoder: EncoderConfig,
     ) -> None:
+        """
+        Filter by match and shuffle unique recordings.
+
+        @param: split - Partition used to select matches. (str)
+        @param: count - Number of gameplay clips. (int | None)
+        @param: original - Pretraining recording sources. (PretrainConfig)
+        @param: settings - Held-out match and input sampling rules. (StageTwoConfig)
+        @param: encoder - Clip shape and sampling rates. (EncoderConfig)
+
+        Returns:
+            None
+
+        Raises:
+            ValueError: If no usable recordings match the split.
+        """
         self.split, self.settings = split, settings
         source = original.data.sources["opencs2"]
         excluded = {settings.data.held_out_game_match}
@@ -194,6 +304,17 @@ class GameSource(ClipDataset):
         super().__init__([], config, encoder)
 
     def __getitem__(self, index: int) -> dict[str, Tensor]:
+        """
+        Look for a decodable window with enough live player ticks to reconstruct the controls.
+
+        @param: index - Gameplay draw within the split. (int)
+
+        Returns:
+            dict[str, Tensor] - Decoded clip with frame-aligned controls.
+
+        Raises:
+            RuntimeError: If no readable window with valid controls was found.
+        """
         seconds = (self.encoder.total_frames + 1) / self.encoder.video_rate
         for attempt in range(self.config.attempts):
             position = index + attempt * 7919
@@ -236,9 +357,26 @@ class GameSource(ClipDataset):
 
 
 class TimelineSource(ClipDataset):
+    """Spread camera openings along a panorama, giving longer recordings more sampling slots."""
+
     def __init__(
         self, name: str, count: int, original: PretrainConfig, settings: StageTwoConfig, encoder: EncoderConfig
     ) -> None:
+        """
+        Give longer recordings more sampling slots.
+
+        @param: name - Panorama source name. (str)
+        @param: count - Requested sampling slots. (int)
+        @param: original - Pretraining dataset configuration. (PretrainConfig)
+        @param: settings - Turn geometry and source selection. (StageTwoConfig)
+        @param: encoder - Clip shape and sampling rates. (EncoderConfig)
+
+        Returns:
+            None
+
+        Raises:
+            ValueError: If no usable panoramas are available.
+        """
         data = settings.data
         self.settings = settings
         examples = []
@@ -275,6 +413,17 @@ class TimelineSource(ClipDataset):
         super().__init__(examples, config, encoder)
 
     def __getitem__(self, index: int) -> dict[str, Tensor]:
+        """
+        Pick a time and heading within the selected slot.
+
+        @param: index - Sampling slot in the recording timeline. (int)
+
+        Returns:
+            dict[str, Tensor] - Three branches with synchronized audio and camera movement.
+
+        Raises:
+            RuntimeError: If no panoramic window could be decoded.
+        """
         config = self.encoder
         horizon = self.settings.data.forecast_steps / config.video_rate
         for attempt in range(self.config.attempts):
@@ -305,9 +454,30 @@ class TimelineSource(ClipDataset):
 
 
 class PanoramaSource(Dataset[dict[str, Tensor]]):
+    """Sample turns around isolated sound events with annotated positions.
+
+    Training examples include the alternative camera views. Opening-only examples carry the final target
+    angles so the actor can be scored without seeing those views.
+    """
+
     def __init__(
         self, split: str, encoder: EncoderConfig, settings: StageTwoConfig, *, opening_only: bool = False
     ) -> None:
+        """
+        Find events with room for the full turn.
+
+        @param: split - Recording partition. (str)
+        @param: encoder - Observation length and sample rates. (EncoderConfig)
+        @param: settings - Event selection rules and camera geometry. (StageTwoConfig)
+        @param: opening_only - Return only observations and target angles. (bool)
+
+        Returns:
+            None
+
+        Raises:
+            ValueError: If media is missing, the turn exceeds the forecast or no eligible events
+                remain.
+        """
         data = settings.data
         root = data.panorama_media
         if root is None:
@@ -348,9 +518,23 @@ class PanoramaSource(Dataset[dict[str, Tensor]]):
             raise ValueError(f"No stable STARSS23 cues with sufficient context and forecast time for {split}.")
 
     def __len__(self) -> int:
+        """
+        Number of selected views.
+
+        Returns:
+            int - Number of selected annotated cases.
+        """
         return len(self.cases)
 
     def __getitem__(self, index: int) -> dict[str, Tensor]:
+        """
+        Render a case and include target angles for opening-only samples.
+
+        @param: index - Index of the annotated camera opening. (int)
+
+        Returns:
+            dict[str, Tensor] - Observed clip and target angles or the full set of turn branches.
+        """
         recording, row, direction, group = self.cases[index]
         camera, audio = open_panorama(recording.video, recording.audio, self.config.sample_rate)
         clip = panorama_clip(row, camera, audio, self.config, direction, self.settings, opening_only=self.opening_only)
@@ -361,6 +545,18 @@ class PanoramaSource(Dataset[dict[str, Tensor]]):
 
 
 def load_sounds(path: Path, sample_rate: int) -> tuple[NDArray[np.float32], ...]:
+    """
+    Load non-silent WAVs as mono.
+
+    @param: path - Directory containing WAV clips. (Path)
+    @param: sample_rate - Requested audio rate in Hz. (int)
+
+    Returns:
+        tuple[NDArray[np.float32], ...] - Non-silent mono waveforms.
+
+    Raises:
+        ValueError: If no usable waveform was found.
+    """
     sounds = []
     for file in sorted(path.glob("*.wav")):
         signal = AudioDecoder(file, sample_rate=sample_rate, num_channels=1).get_all_samples().data[0]
@@ -377,6 +573,20 @@ def synthetic_scene(
     config: EncoderConfig,
     settings: StageTwoConfig,
 ) -> dict[str, Tensor]:
+    """
+    Render three camera paths through the same simulated scene.
+
+    The run seed and scene index fix the room, sound and source position. All branches share the observed
+    audio, even where interpolation toward the first turn would otherwise change it.
+
+    @param: scene_index - Scene index combined with the run seed. (int)
+    @param: sounds - Pool of mono source recordings. (tuple[NDArray[np.float32], ...])
+    @param: config - Image dimensions and sample rates. (EncoderConfig)
+    @param: settings - Camera motion, acoustics and run seed. (StageTwoConfig)
+
+    Returns:
+        dict[str, Tensor] - Frames, waveforms and angular increments for three matched branches.
+    """
     random = np.random.default_rng([settings.fit.seed, scene_index])
     layout = int(random.integers(2**31))
     bearing = float(random.uniform(52, 60)) * (-1 if scene_index % 2 else 1)
@@ -424,7 +634,21 @@ def synthetic_scene(
 
 
 class SyntheticSource(Dataset[dict[str, Tensor]]):
+    """Seeded synthetic scenes."""
+
     def __init__(self, settings: StageTwoConfig, encoder: EncoderConfig) -> None:
+        """
+        Load the sounds once.
+
+        @param: settings - Scene count, sound directory and camera settings. (StageTwoConfig)
+        @param: encoder - Image dimensions and sampling rates. (EncoderConfig)
+
+        Returns:
+            None
+
+        Raises:
+            ValueError: If scene count or source audio is missing.
+        """
         data = settings.data
         if data.synthetic_scenes is None or data.synthetic_sounds is None:
             raise ValueError("Configure the synthetic scene count and sounds.")
@@ -433,13 +657,40 @@ class SyntheticSource(Dataset[dict[str, Tensor]]):
         self.sounds = load_sounds(data.synthetic_sounds, encoder.sample_rate)
 
     def __len__(self) -> int:
+        """
+        Number of scenes to render.
+
+        Returns:
+            int - Configured number of simulated scenes.
+        """
         return self.count
 
     def __getitem__(self, index: int) -> dict[str, Tensor]:
+        """
+        Render the scene for this seed and index.
+
+        @param: index - Scene index used to derive the random seed. (int)
+
+        Returns:
+            dict[str, Tensor] - Matched left, hold and right clips.
+        """
         return synthetic_scene(index, self.sounds, self.encoder, self.settings)
 
 
 def raw_source(name: str, settings: StageTwoConfig, original: PretrainConfig) -> Dataset[dict[str, Tensor]]:
+    """
+    Pick the dataset or simulator by name.
+
+    @param: name - Configured source identifier. (str)
+    @param: settings - Fine-tuning source and turn settings. (StageTwoConfig)
+    @param: original - Pretraining configuration for the base checkpoint. (PretrainConfig)
+
+    Returns:
+        Dataset[dict[str, Tensor]] - Source dataset before control padding.
+
+    Raises:
+        ValueError: If the requested controlled source is unknown.
+    """
     encoder = settings.data.encoder_for_forecast(original.encoder)
     if name == "sphere360" or (name == "panorama-train" and name in settings.data.source_clips):
         return TimelineSource(name, settings.data.source_clips[name], original, settings, encoder)
@@ -458,7 +709,25 @@ def raw_source(name: str, settings: StageTwoConfig, original: PretrainConfig) ->
 
 
 class StageTwoSource(Dataset[dict[str, Tensor]]):
+    """Give single clips and three-way turns the same branch and control axes.
+
+    A source with unknown actions needs a validity flag so its zero-filled controls remain distinguishable
+    from a stationary camera.
+    """
+
     def __init__(self, name: str, settings: StageTwoConfig) -> None:
+        """
+        Require a validity bit for unknown controls.
+
+        @param: name - Source name from the run configuration. (str)
+        @param: settings - Base checkpoint, data settings and control layout. (StageTwoConfig)
+
+        Returns:
+            None
+
+        Raises:
+            ValueError: If unknown actions have no validity flag.
+        """
         original = PretrainConfig.from_checkpoint(settings.fit.checkpoint)
         self.samples = raw_source(name, settings, original)
         self.known = name not in settings.fit.observational_sources
@@ -467,9 +736,30 @@ class StageTwoSource(Dataset[dict[str, Tensor]]):
             raise ValueError("Observational sources require control validity flags.")
 
     def __len__(self) -> int:
+        """
+        Count scenes before splitting into branches.
+
+        Returns:
+            int - Number of source examples before expanding turns.
+        """
         return len(self.samples)
 
     def __getitem__(self, index: int) -> dict[str, Tensor]:
+        """
+        Add the branch axis if needed and pad the controls.
+
+        When present, the first control value marks whether the action is known. This distinguishes a
+        recorded hold from footage with no controls.
+
+        @param: index - Source example to convert. (int)
+
+        Returns:
+            dict[str, Tensor] - Frames, waveform and padded actions with a leading branch axis, plus room
+            ID when available.
+
+        Raises:
+            ValueError: If a source supplies more controls than the model accepts.
+        """
         clip = self.samples[index]
         frames, waveform, actions = clip["frames"], clip["waveform"], clip["actions"]
         if frames.ndim == 4:
@@ -479,6 +769,7 @@ class StageTwoSource(Dataset[dict[str, Tensor]]):
             raise ValueError(f"Expected at most {width} control axes, got {actions.shape[-1]}.")
         packed = pad(actions, (int(self.controls.validity_flag), width - actions.shape[-1]))
         if self.controls.validity_flag:
+            # Zero with a valid flag means hold still. Zero without the flag means the action is unknown.
             packed[..., 0] = self.known
         batch = {"frames": frames, "waveform": waveform, "actions": packed}
         if "room" in clip:
@@ -487,6 +778,12 @@ class StageTwoSource(Dataset[dict[str, Tensor]]):
 
 
 def command_line() -> None:
+    """
+    Print the dataset size and shapes for one sample.
+
+    Returns:
+        None - The sample summary is printed to standard output.
+    """
     parser = argparse.ArgumentParser(description="Inspect a raw Stage 2 episode before encoding.")
     parser.add_argument("config", type=Path)
     parser.add_argument("--index", type=int, default=0)

@@ -111,14 +111,18 @@ huggingface = modal.Secret.from_name("huggingface-secret", environment_name="mai
     secrets=[huggingface],
 )
 class ForecastGPU:
+    """Keep the model on the GPU between requests."""
+
     @modal.enter()
     def start(self) -> None:
+        """Load weights on container startup."""
         self.stage = ForecastStage(DeploymentSettings.from_environment())
         self.stage.warmup()
         cache.commit()
 
     @modal.method()
     def generate(self, context: bytes, options: dict[str, object]) -> bytes:
+        """Run a forecast and serialize the tensors."""
         return self.stage.generate(context, ForecastOptions.model_validate(options))
 
 
@@ -136,6 +140,7 @@ app.include(gpu_app)
     include_source=False,
 )
 def warm_cache() -> None:
+    """Download weights for offline runs."""
     runtime = DeploymentSettings.from_environment()
     snapshot = forecast_snapshot(runtime.model_path, runtime.model_revision)
     if runtime.policy_path and runtime.world_path:
@@ -160,6 +165,16 @@ def warm_cache() -> None:
     _experimental_restrict_output=True,
 )
 def decode_clip(payload: bytes, start: float | None, encoder_json: str) -> Iterator[bytes | float | str]:
+    """
+    Stream the start time and tensor chunks, or a message explaining why decoding failed.
+
+    @param: payload - Uploaded media bytes. (bytes)
+    @param: start - Start in seconds, or None for the earliest usable time. (float | None)
+    @param: encoder_json - Serialized encoder settings. (str)
+
+    Yields:
+        bytes | float | str - Resolved timestamp followed by tensor chunks, or a single error message.
+    """
     encoder = EncoderConfig.model_validate_json(encoder_json)
     try:
         prepared, resolved_start = prepare_context(payload, start, encoder)
@@ -173,10 +188,26 @@ def decode_clip(payload: bytes, start: float | None, encoder_json: str) -> Itera
 
 
 class ModalForecastWorker:
+    """Track Modal jobs across requests by call ID."""
+
     def __init__(self) -> None:
+        """Get a handle to the GPU worker."""
         self.gpu = ForecastGPU()
 
     async def prepare(self, clip: bytes, start: float | None, encoder: EncoderConfig) -> tuple[bytes, float] | str:
+        """
+        Collect the decoded clip from the worker.
+
+        @param: clip - Uploaded media bytes. (bytes)
+        @param: start - Requested offset in seconds, or None for automatic selection. (float | None)
+        @param: encoder - Frame dimensions, rates and observation length. (EncoderConfig)
+
+        Returns:
+            tuple[bytes, float] | str - Tensor bytes and resolved timestamp, or a rejection message.
+
+        Raises:
+            ValueError: If decoded tensors exceed the transfer limit.
+        """
         prepared = bytearray()
         resolved_start: float | None = None
         async for chunk in decode_clip.remote_gen.aio(clip, start, encoder.model_dump_json()):
@@ -192,10 +223,12 @@ class ModalForecastWorker:
         return bytes(prepared), resolved_start
 
     async def submit(self, context: bytes, options: ForecastOptions) -> str:
+        """Start a job and return its call ID."""
         call = await self.gpu.generate.spawn.aio(context, options.model_dump())
         return call.object_id
 
     async def result(self, call_id: str) -> bytes | None:
+        """Poll without blocking. Return None while the GPU job is running."""
         try:
             return await modal.FunctionCall.from_id(call_id).get.aio(timeout=0)
         except (
@@ -211,9 +244,11 @@ class ModalForecastWorker:
             return None
 
     async def cancel(self, call_id: str) -> None:
+        """Cancel the Modal call."""
         await modal.FunctionCall.from_id(call_id).cancel.aio()
 
     async def commit(self) -> None:
+        """Flush the shared volume."""
         await data.commit.aio()
 
 
@@ -236,6 +271,7 @@ class ModalForecastWorker:
 @modal.concurrent(max_inputs=4)
 @modal.asgi_app()
 def web() -> FastAPI:
+    """Build the web app with any available replays."""
     runtime = DeploymentSettings.from_environment()
     login = PasswordSettings.from_environment()
     config = Path(hf_hub_download(runtime.model_path, "config.json", revision=runtime.model_revision))

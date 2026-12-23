@@ -13,6 +13,15 @@ from SpeakUp.utils.hub import SpeakUpConfig
 
 
 def load_forecast_model(location: str, image_size: int | None) -> SpeakUp:
+    """
+    Load weights and optionally resize the grid.
+
+    @param: location - Local checkpoint or Hub repository. (str)
+    @param: image_size - Optional square input size in pixels. (int | None)
+
+    Returns:
+        SpeakUp - Loaded predictor with a matching patch grid.
+    """
     if image_size is None:
         return SpeakUp.from_pretrained(location, strict=True)
 
@@ -32,12 +41,34 @@ def rollout(
     steps: int = 8,
     seed: int = 67,
 ) -> Iterator[tuple[Tensor, Tensor]]:
+    """
+    Yield blocks, feeding each sample its own predictions.
+
+    The horizon counts frames across all blocks. With a block size of 28, a 35-frame request yields 28
+    frames and then 7. Each draw keeps its own rolling context.
+
+    @param: model - Model that generates each block. (SpeakUp)
+    @param: context_video - Observed video patch features. (Tensor)
+    @param: context_audio - Observed audio features. (Tensor)
+    @param: horizon - Total future frames to generate. (int)
+    @param: futures - Independent trajectories per input. (int)
+    @param: steps - Euler iterations per block. (int)
+    @param: seed - Initial random seed. (int)
+
+    Returns:
+        tuple[Tensor, Tensor] - Video and audio blocks with a separate trajectory axis, trimmed to the
+        remaining horizon.
+
+    Raises:
+        ValueError: If a sampling count is invalid or the opening has the wrong length.
+    """
     context = model.encoder_config.context_frames
     block_size = model.encoder_config.total_frames - context
     if min(horizon, block_size, futures, steps) < 1:
         raise ValueError("The horizon, block size, futures, and solver steps must be positive.")
     if context_video.shape[1] != context or context_audio.shape[:2] != context_video.shape[:2]:
         raise ValueError("Pass exactly the configured context steps in both modalities.")
+    # Fold futures into the batch so each trajectory keeps its own rolling history.
     video_history, audio_history = (
         repeat(history, "batch ... -> (batch future) ...", future=futures) for history in (context_video, context_audio)
     )
@@ -64,6 +95,24 @@ def forecast_window(
     *,
     bfloat16: bool = False,
 ) -> dict[str, Tensor]:
+    """
+    Split one encoded clip into observations and a recorded future, then predict from the observations.
+
+    The returned predictions have an extra sample axis after the batch axis. Each sample is compared with
+    the same recorded future.
+
+    @param: model - Forecast model. (SpeakUp)
+    @param: clip - Recording to sample. (ClipReader)
+    @param: device - Device holding the model. (torch.device)
+    @param: start - Window start in seconds. (float)
+    @param: steps - Euler iterations per forecast. (int)
+    @param: futures - Samples per opening. (int)
+    @param: seed - Noise seed. (int)
+    @param: bfloat16 - Enable bfloat16 autocast on CUDA. (bool)
+
+    Returns:
+        dict[str, Tensor] - Observed, recorded and predicted video and audio features.
+    """
     frames, waveform = clip.read(start, model.encoder_config.total_frames)
     video, audio = model.encode(frames.to(device), waveform.to(device))
     context = model.encoder_config.context_frames
@@ -82,6 +131,16 @@ def forecast_window(
 
 
 def save_latents(path: Path, latents: dict[str, Tensor], metadata: dict[str, str]) -> None:
+    """
+    Write a temporary file and replace the destination.
+
+    @param: path - Destination safetensors file. (Path)
+    @param: latents - Named feature tensors. (dict[str, Tensor])
+    @param: metadata - String metadata stored alongside the tensors. (dict[str, str])
+
+    Returns:
+        None - The completed tensor file replaces the destination.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=path.parent) as temporary:
         staged = Path(temporary) / path.name
@@ -103,6 +162,30 @@ def run_long_clip(
     seed: int,
     save_windows: bool,
 ) -> None:
+    """
+    Scan a recording for prediction errors or generate a longer sequence from one opening.
+
+    With no horizon, each window starts from recorded frames and reports video and audio errors. A horizon
+    in frames switches to rolling predictions and reports the length and shape of each block instead.
+
+    @param: model - Forecast model. (SpeakUp)
+    @param: clip - Recording supplying the observations. (ClipReader)
+    @param: output - Optional directory for tensor files. (Path | None)
+    @param: device - Model device. (torch.device)
+    @param: start - Initial offset in seconds. (float)
+    @param: horizon - Future frames to generate, or None to scan recorded windows. (int | None)
+    @param: stride - Frame spacing between scan windows, defaulting to one forecast block. (int | None)
+    @param: steps - Euler iterations per prediction. (int)
+    @param: futures - Trajectories per opening. (int)
+    @param: seed - Seed for the first prediction. (int)
+    @param: save_windows - Save predictions for each scanned window. (bool)
+
+    Returns:
+        None - The report is printed as JSON and optional tensor files are written to disk.
+
+    Raises:
+        ValueError: If the forecast is empty or no complete scan window fits.
+    """
     config = model.encoder_config
     context = config.context_frames
     block_size = config.total_frames - context

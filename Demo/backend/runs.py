@@ -18,14 +18,18 @@ from SpeakUp.models.schema import EncoderConfig
 
 
 class RunStore:
+    """Store each user's runs and worker call IDs."""
+
     def __init__(self, directory: Path) -> None:
+        """Set the database and output paths."""
         self.database = directory / "runs.duckdb"
         self.artifacts = directory / "runs"
 
     def initialize(self, accounts: dict[str, SecretStr]) -> frozenset[UUID]:
         """
-        uses DuckDB to make a nice little OLAP database for unames and password hashes as well as media and run metadata.
-        Accounts don't ever get referenced directly so someone can't just IDOR through, and I use an external package (currently using itsdangerous ) for communicating this across 2 modal workspaces.
+        Create the tables and return the IDs of accounts that can sign in.
+
+        Disabling a provisioned account keeps its run history. Signup passwords stay unchanged.
         """
         self.database.parent.mkdir(parents=True, exist_ok=True)
         with duckdb.connect(self.database) as connection:
@@ -81,6 +85,7 @@ class RunStore:
         return frozenset(account_xid for (account_xid,) in rows)
 
     def register(self, username: str, password_hash: str) -> UUID | None:
+        """Create an account or return None if the username is taken."""
         with duckdb.connect(self.database) as connection:
             connection.begin()
             row = connection.execute(
@@ -98,6 +103,7 @@ class RunStore:
         return row[0] if row is not None else None
 
     def credentials(self, username: str | None) -> tuple[UUID, str] | None:
+        """Look up the account ID and password hash."""
         with duckdb.connect(self.database) as connection:
             return connection.execute(
                 "SELECT account_xid, password_hash FROM users WHERE username = ? AND password_hash IS NOT NULL",
@@ -105,6 +111,7 @@ class RunStore:
             ).fetchone()
 
     def artifact(self, owner: UUID, run_id: UUID) -> Path:
+        """Return the path to the user's saved forecast."""
         return self.artifacts / str(owner) / f"{run_id}.safetensors"
 
     def enqueue(
@@ -116,6 +123,7 @@ class RunStore:
         options: ForecastOptions,
         call_id: str,
     ) -> None:
+        """Save the run and worker call ID."""
         timestamp = datetime.now(UTC).replace(tzinfo=None)
         with duckdb.connect(self.database) as connection:
             connection.execute(
@@ -134,6 +142,7 @@ class RunStore:
             )
 
     def finish(self, owner: UUID, run_id: UUID, result: bytes | None) -> None:
+        """Publish the forecast atomically or mark the run as failed if the result is None."""
         if result is None:
             with duckdb.connect(self.database) as connection:
                 connection.execute(
@@ -158,9 +167,7 @@ class RunStore:
             raise
 
     def recent(self, owner: UUID, run_id: UUID | None = None) -> list[ForecastRun]:
-        """
-        not sure why I picked 12, could be like 5 but 12 is ok I guess. Google AI overview sample code gave that which might be breaking artisan track but surely that's fine... happy to explain this, literally jusst a conditional lookup from the local .duckdb file
-        """
+        """Fetch one run or the user's last 12."""
         with duckdb.connect(self.database) as connection:
             rows = connection.execute(
                 """
@@ -184,6 +191,8 @@ class RunStore:
 
 
 class ForecastQueue:
+    """Submit jobs and collect completed forecasts when users check their runs."""
+
     def __init__(
         self,
         settings: DeploymentSettings,
@@ -191,6 +200,7 @@ class ForecastQueue:
         store: RunStore,
         worker: ForecastWorker,
     ) -> None:
+        """Set up the worker, store and lock."""
         self.settings = settings
         self.encoder = encoder
         self.store = store
@@ -206,6 +216,21 @@ class ForecastQueue:
         *,
         auto_start: bool = False,
     ) -> ForecastSubmission:
+        """
+        Decode an upload and queue it with the start time chosen by the decoder.
+
+        @param: owner - Submitting account. (UUID)
+        @param: filename - Source name shown in history. (str)
+        @param: chunks - Asynchronous stream of uploaded bytes. (AsyncIterable[bytes])
+        @param: options - Requested start time and sampling settings. (ForecastOptions)
+        @param: auto_start - Let the decoder choose the first usable window. (bool)
+
+        Returns:
+            ForecastSubmission - Run ID and resolved start time.
+
+        Raises:
+            HTTPException: If the upload is too large, invalid or blocked by a pending run.
+        """
         clip = bytearray()
         async for chunk in chunks:
             if len(clip) + len(chunk) > self.settings.max_clip_bytes:
@@ -223,6 +248,20 @@ class ForecastQueue:
         return ForecastSubmission(run_id, resolved_start)
 
     async def submit_context(self, owner: UUID, filename: str, context: bytes, options: ForecastOptions) -> UUID:
+        """
+        Queue one forecast per user and cancel the job if its ID cannot be saved.
+
+        @param: owner - Submitting account. (UUID)
+        @param: filename - Display name for the source. (str)
+        @param: context - Serialized opening ready for inference. (bytes)
+        @param: options - Resolved clip offset and sampling settings. (ForecastOptions)
+
+        Returns:
+            UUID - Newly recorded run ID.
+
+        Raises:
+            HTTPException: If the account already has a queued forecast.
+        """
         async with self.state:
             runs = await self.refresh(owner)
             if any(run.status == "queued" for run in runs):
@@ -240,12 +279,14 @@ class ForecastQueue:
                     call_id,
                 )
             except Exception:
+                # Avoid leaving an untracked GPU job if the local database write fails.
                 await self.worker.cancel(call_id)
                 raise
             await self.worker.commit()
             return run_id
 
     async def refresh(self, owner: UUID, run_id: UUID | None = None) -> list[ForecastRun]:
+        """Save completed forecasts and mark failed calls, leaving pending jobs in the queue."""
         runs = await to_thread(self.store.recent, owner, run_id)
         changed = False
         for run in runs:
@@ -267,5 +308,6 @@ class ForecastQueue:
         return runs
 
     async def recent(self, owner: UUID, run_id: UUID | None = None) -> list[ForecastRun]:
+        """Refresh this user's runs under the queue lock."""
         async with self.state:
             return await self.refresh(owner, run_id)

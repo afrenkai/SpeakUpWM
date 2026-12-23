@@ -1,3 +1,5 @@
+"""Package model weights, configuration and standalone Python loaders for the Hub."""
+
 import argparse
 import ast
 import inspect
@@ -15,6 +17,12 @@ from SpeakUp.utils import hub
 
 
 def standalone_model_source() -> str:
+    """
+    Assemble the loader from local model definitions so an export can run outside this checkout.
+
+    Returns:
+        str - Python source for the exported Hub module.
+    """
     sources = []
     for module in (schema, encoders, world_model, speakup, hub):
         source = inspect.getsource(module)
@@ -27,6 +35,16 @@ def standalone_model_source() -> str:
 
 
 def export(model: SpeakUp, folder: Path, model_card: Path | None = None) -> None:
+    """
+    Write weights, config and loader code.
+
+    @param: model - Trained model to package. (SpeakUp)
+    @param: folder - Destination for model files and loader code. (Path)
+    @param: model_card - Optional Markdown file copied into the export as README.md. (Path | None)
+
+    Returns:
+        None - The destination contains the model files and Python loader.
+    """
     model.save_pretrained(folder)
     (folder / "hub.py").write_text(standalone_model_source())
     config = hub.SpeakUpConfig.from_pretrained(folder)
@@ -44,6 +62,22 @@ def upload_stage1(
     training_checkpoint: bool = False,
     model_card: Path | None = None,
 ) -> None:
+    """
+    Export locally and upload unless this is a dry run.
+
+    @param: source - Model location or training checkpoint directory. (str)
+    @param: folder - Local export directory. (Path)
+    @param: repository - Destination Hub repository. (str)
+    @param: dry_run - Write the local export without uploading it. (bool)
+    @param: training_checkpoint - Read a trainer checkpoint instead of a pretrained export. (bool)
+    @param: model_card - Optional Markdown model card. (Path | None)
+
+    Returns:
+        None - The local export remains available even on a dry run.
+
+    Raises:
+        ValueError: If the training checkpoint contains incompatible weights.
+    """
     if training_checkpoint:
         checkpoint = Path(source)
         model = SpeakUp.from_config(ModelSettings.from_checkpoint(checkpoint))
@@ -63,6 +97,14 @@ def upload_stage1(
 
 
 def upload_stage2(arguments: list[str]) -> None:
+    """
+    Export a self-contained stage-two model, merging any adapter into its base weights.
+
+    @param: arguments - Command-line arguments selecting the fine-tuned model and destination. (list[str])
+
+    Returns:
+        None - The command writes or uploads the requested model export.
+    """
     parser = argparse.ArgumentParser(allow_abbrev=False, description="Upload a Stage 2 fit using hf upload.")
     parser.add_argument("repo_id")
     parser.add_argument("directory", type=Path)
@@ -79,6 +121,20 @@ def upload_stage2(arguments: list[str]) -> None:
 
 
 def upload_stage3(arguments: list[str]) -> None:
+    """
+    Export the camera actor after checking its controls against the forecast model.
+
+    Replace local training paths in the saved settings so the uploaded configuration does not depend on
+    the machine that trained the actor.
+
+    @param: arguments - Command-line arguments selecting the policy run and destination. (list[str])
+
+    Returns:
+        None - The command writes or uploads the requested policy export.
+
+    Raises:
+        ValueError: If the actor and forecast model use different control layouts.
+    """
     parser = argparse.ArgumentParser(description="Publish the turn actor policy.")
     parser.add_argument("repo_id")
     parser.add_argument("run", type=Path, help="Directory containing fit/ and policy/")
@@ -125,7 +181,6 @@ def upload_stage3(arguments: list[str]) -> None:
 
 
 if __name__ == "__main__":
-    # holy trenches lololol
     if sys.argv[1:2] == ["stage3"]:
         upload_stage3(sys.argv[2:])
         sys.exit()

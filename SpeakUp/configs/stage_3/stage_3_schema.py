@@ -5,6 +5,7 @@ from SpeakUp.models.schema import Schema
 
 
 class PolicyConfig(Schema):
+    """Actor and sampling config"""
     output: Path
     hidden_size: PositiveInt
     history_steps: PositiveInt
@@ -20,4 +21,6 @@ class PolicyConfig(Schema):
 
 
 class PolicyRun(StageTwoConfig):
+    """Stage two settings plus the turn policy"""
+
     policy: PolicyConfig

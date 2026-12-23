@@ -11,6 +11,17 @@ from Demo.backend.schema import normalize_username
 
 
 def read_accounts(count: int) -> dict[str, str]:
+    """
+    Prompt for credentials and hash the passwords.
+
+    @param: count - Number of accounts to create. (int)
+
+    Returns:
+        dict[str, str] - Normalized usernames mapped to password hashes.
+
+    Raises:
+        SystemExit: If hidden input is unavailable or a credential fails validation.
+    """
     if not stdin.isatty():
         raise SystemExit("Use an interactive terminal with hidden input.")
     hasher = PasswordHasher()
@@ -35,6 +46,12 @@ def read_accounts(count: int) -> dict[str, str]:
 
 
 def main() -> None:
+    """
+    Create the secret or replace all accounts and rotate the session key.
+
+    Raises:
+        SystemExit: If Modal cannot save the authentication secret.
+    """
     parser = ArgumentParser(description="Provision password accounts in a Modal Secret.")
     parser.add_argument("--accounts", type=int, default=1, help="Number of accounts to provision.")
     parser.add_argument(
