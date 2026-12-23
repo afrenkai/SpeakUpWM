@@ -48,7 +48,6 @@ def render_view(
     distance, face = box_intersection(origin, rays, lower, upper)
     material = np.where(face == 1, np.where(up < 0.0, 0, 1), 2)
 
-    # Offset the furniture in world coordinates so it stays fixed as the camera turns.
     furniture = (
         ((-0.73 * half_width, 0.0, 3.6), (0.88, 2.25, 0.7)),
         ((0.54 * half_width, 0.0, 2.8), (1.20, 0.8, 1.25)),
@@ -93,7 +92,6 @@ def render_view(
     palette += rng.uniform(-15.0, 15.0, palette.shape)
     rgb = palette[material]
 
-    # Surface marks use intersected world points so texture tracks view geometry.
     board = np.floor(world_x * 2.2)
     plank_end = (world_z + 0.34 * board) % 1.08
     floor_seam = ((world_x * 2.2) % 1.0 < 0.045) | (plank_end < 0.025)
@@ -125,7 +123,6 @@ def render_stereo(
     lateral = np.sin(np.deg2rad(bearing - angles))
     delay = rate * settings.ear_spacing_m / settings.sound_speed_m_per_s
     amplitude = 10 ** (settings.ear_level_db * lateral / 40)
-    # Keep the mean squared gain across the ears constant as their levels change.
     normalization = np.sqrt((amplitude**2 + amplitude**-2) / 2)
     ticks = np.arange(len(mono))
     left = np.interp((samples - delay * (1 + lateral) / 2) % len(mono), ticks, mono, period=len(mono))

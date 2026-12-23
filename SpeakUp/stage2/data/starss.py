@@ -81,6 +81,9 @@ def choose_recordings(root: Path, split: str, count: int, seed: int) -> list[Sta
 
 
 def angle(degrees: float) -> float:
+    """
+    you can read this I dont need to write a docstring
+    """
     return (degrees + 180) % 360 - 180
 
 
@@ -93,7 +96,6 @@ def starss_windows(
     budget: int,
     random: np.random.Generator,
 ) -> list[SourceWindow]:
-    """STARSS23 annotations use 100 ms ticks and positive azimuth to the left."""
     points: dict[int, list[tuple[int, int, float, float]]] = defaultdict(list)
     with recording.metadata.open() as annotations:
         for row in csv.reader(annotations):

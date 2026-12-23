@@ -34,7 +34,6 @@ def paired_audio_forecasts(
 ) -> tuple[
     Float[Tensor, "candidate future patch video_feature"], Float[Tensor, "candidate future patch video_feature"]
 ]:
-    """Compare candidate actions from one shared opening with matched noise across actions and audio conditions."""
     context = model.context_steps
     candidates = len(controls)
     generator = torch.Generator(device=video.device).manual_seed(seed)
